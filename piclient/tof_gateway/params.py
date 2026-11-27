@@ -56,6 +56,8 @@ class Params:
     roi_y: int = 60
     roi_w: int = 80
     roi_h: int = 60
+    mesh_stride: int = 2
+    mesh_max_edge_mm: float = 50.0
 
     def to_dict(self) -> dict:
         return {item.name: getattr(self, item.name) for item in fields(self)}
@@ -150,3 +152,13 @@ def _validate(values: dict) -> None:
         values[key] = int(values[key])
     if values["roi_w"] <= 0 or values["roi_h"] <= 0:
         raise ValueError("roi_w 與 roi_h 必須大於 0")
+
+    mesh_stride = int(values["mesh_stride"])
+    if not 1 <= mesh_stride <= 8:
+        raise ValueError("mesh_stride 必須介於 1 到 8")
+    values["mesh_stride"] = mesh_stride
+
+    mesh_max_edge_mm = float(values["mesh_max_edge_mm"])
+    if not 1 <= mesh_max_edge_mm <= 500:
+        raise ValueError("mesh_max_edge_mm 必須介於 1 到 500")
+    values["mesh_max_edge_mm"] = mesh_max_edge_mm

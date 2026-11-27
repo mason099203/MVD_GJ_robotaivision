@@ -19,6 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
 from camera import STREAMS, CameraWorker, FrameHub
+from mesh import build_mesh_binary
 from params import PRESETS, Params, apply_preset, apply_updates
 from servo_swing import ServoSwitch
 
@@ -46,14 +47,122 @@ class Gateway:
         self.hub = FrameHub()
         self.worker = CameraWorker(self.hub, self.params, self.params_lock, options)
         self.servo = ServoSwitch()
+        self._control_lock = threading.Lock()
+        self._link_shutter_tof = True
+        self._mesh_lock = threading.Lock()
+        self._mesh_cache: dict = {
+            "seq": -1,
+            "key": None,
+            "blob": None,
+        }
 
     def start(self) -> None:
-        self.worker.start()
         self.servo.start()
+        # Boot with shutter closed so TOF stays off until explicitly opened.
+        try:
+            self.servo.set_on(False)
+        except RuntimeError:
+            pass
+        self.worker.start()
 
     def stop(self) -> None:
+        self.worker.disable(wait=True, timeout=5.0)
         self.worker.stop()
+        try:
+            self.servo.set_on(False)
+        except RuntimeError:
+            pass
         self.servo.close()
+
+    def shutter_status(self) -> dict:
+        _, _, camera = self.hub.snapshot()
+        servo = self.servo.status()
+        with self._control_lock:
+            linked = self._link_shutter_tof
+        return {
+            "servo": servo,
+            "shutter_open": bool(servo.get("on")),
+            "link": linked,
+            "camera": camera,
+            "power": self.worker.power_status(),
+        }
+
+    def set_link(self, linked: bool) -> dict:
+        with self._control_lock:
+            self._link_shutter_tof = bool(linked)
+            linked_now = self._link_shutter_tof
+            shutter_open = bool(self.servo.status().get("on"))
+        if linked_now:
+            # Align TOF to the current shutter state when enabling link.
+            return self.set_shutter(shutter_open)
+        return self.shutter_status()
+
+    def set_shutter(self, opened: bool) -> dict:
+        with self._control_lock:
+            linked = self._link_shutter_tof
+        if linked:
+            if opened:
+                servo = self.servo.set_on(True)
+                self.worker.enable()
+            else:
+                self.worker.disable(wait=True, timeout=8.0)
+                servo = self.servo.set_on(False)
+        else:
+            servo = self.servo.set_on(bool(opened))
+        return self.shutter_status() | {"servo": servo, "shutter_open": bool(opened)}
+
+    def set_tof(self, on: bool) -> dict:
+        with self._control_lock:
+            linked = self._link_shutter_tof
+        if linked:
+            # In link mode TOF follows the shutter; keep them aligned.
+            return self.set_shutter(bool(on))
+        if on:
+            self.worker.enable()
+        else:
+            self.worker.disable(wait=True, timeout=8.0)
+        return self.shutter_status()
+
+    def toggle_shutter(self) -> dict:
+        return self.set_shutter(not bool(self.servo.status().get("on")))
+
+    def toggle_tof(self) -> dict:
+        power = self.worker.power_status().get("power")
+        on = power in ("on", "starting") or self.worker.is_enabled()
+        return self.set_tof(not on)
+
+    def mesh_binary(self) -> bytes | None:
+        raw = self.hub.snapshot_raw()
+        if raw is None:
+            return None
+        with self.params_lock:
+            params = self.params.copy()
+        key = (
+            raw["seq"],
+            params.mesh_stride,
+            params.mesh_max_edge_mm,
+            params.min_range_mm,
+            params.max_range_mm,
+            params.confidence,
+            params.amplitude_threshold,
+            params.colormap,
+            round(float(raw["intrinsics"].get("fx", 0)), 3),
+            round(float(raw["intrinsics"].get("fy", 0)), 3),
+        )
+        with self._mesh_lock:
+            if self._mesh_cache["key"] == key and self._mesh_cache["blob"] is not None:
+                return self._mesh_cache["blob"]
+        blob = build_mesh_binary(
+            raw["depth"],
+            raw["confidence"],
+            raw["amplitude"],
+            params,
+            raw["intrinsics"],
+            seq=raw["seq"],
+        )
+        with self._mesh_lock:
+            self._mesh_cache = {"seq": raw["seq"], "key": key, "blob": blob}
+        return blob
 
 
 def make_handler(gateway: Gateway):
@@ -76,7 +185,11 @@ def make_handler(gateway: Gateway):
             elif path == "/api/v1/presets":
                 self._json(200, {"presets": PRESETS})
             elif path == "/api/v1/servo":
-                self._json(200, {"servo": gateway.servo.status()})
+                self._json(200, gateway.shutter_status())
+            elif path == "/api/v1/mesh":
+                self._mesh()
+            elif path == "/api/v1/intrinsics":
+                self._intrinsics()
             elif path.startswith("/stream/"):
                 self._mjpeg(path.removeprefix("/stream/"))
             elif path.startswith("/snapshot/") and path.endswith(".jpg"):
@@ -111,7 +224,8 @@ def make_handler(gateway: Gateway):
             self._json(404, {"error": "找不到路徑"})
 
         def log_message(self, fmt: str, *args) -> None:
-            if str(args[0]).startswith("GET /stream/"):
+            message = str(args[0])
+            if message.startswith("GET /stream/") or message.startswith("GET /api/v1/mesh"):
                 return
             super().log_message(fmt, *args)
 
@@ -137,19 +251,65 @@ def make_handler(gateway: Gateway):
                 self._json(400, {"error": str(exc)})
                 return
             try:
-                if "on" in body:
-                    payload = gateway.servo.set_on(bool(body["on"]))
+                if "link" in body:
+                    payload = gateway.set_link(bool(body["link"]))
+                elif "tof" in body:
+                    payload = gateway.set_tof(bool(body["tof"]))
+                elif "shutter" in body:
+                    payload = gateway.set_shutter(bool(body["shutter"]))
+                elif "on" in body:
+                    payload = gateway.set_shutter(bool(body["on"]))
+                elif body.get("toggle") == "tof":
+                    payload = gateway.toggle_tof()
+                elif body.get("toggle") == "link":
+                    payload = gateway.set_link(not gateway.shutter_status()["link"])
                 else:
-                    payload = gateway.servo.toggle()
+                    payload = gateway.toggle_shutter()
             except RuntimeError as exc:
-                self._json(503, {"error": str(exc), "servo": gateway.servo.status()})
+                self._json(503, {"error": str(exc), **gateway.shutter_status()})
                 return
-            self._json(200, {"servo": payload})
+            self._json(200, payload)
 
         def _health(self) -> None:
+            status = gateway.shutter_status()
+            power = (status.get("power") or {}).get("power")
+            streaming = status.get("camera", {}).get("source") in ("arducam", "simulate")
+            # Gateway itself is up even while shutter/TOF are off.
+            self._json(
+                200,
+                {
+                    "ready": streaming,
+                    "power": power,
+                    "shutter_open": status.get("shutter_open"),
+                    "camera": status.get("camera"),
+                },
+            )
+
+        def _intrinsics(self) -> None:
             _, _, status = gateway.hub.snapshot()
-            ready = status.get("source") in ("arducam", "simulate")
-            self._json(200 if ready else 503, {"ready": ready, "camera": status})
+            self._json(
+                200,
+                {
+                    "intrinsics": status.get("intrinsics") or {},
+                    "camera": {
+                        "source": status.get("source"),
+                        "width": status.get("width"),
+                        "height": status.get("height"),
+                    },
+                },
+            )
+
+        def _mesh(self) -> None:
+            blob = gateway.mesh_binary()
+            if blob is None:
+                self._json(503, {"error": "尚未收到深度幀"})
+                return
+            self._bytes(
+                200,
+                "application/octet-stream",
+                blob,
+                extra={"X-TOF-Mesh": "TOFM"},
+            )
 
         def _html(self) -> None:
             body = _page().encode("utf-8")
@@ -261,10 +421,18 @@ def _page() -> str:
   h1 { font-size: 22px; margin: 0 0 6px; }
   h2 { font-size: 15px; margin: 0 0 10px; font-weight: 600; }
   p { margin: 0; color: #b7b0a4; }
-  .grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
-  figure { margin: 0; background: #1c2128; border: 1px solid #30363d; }
-  figcaption { padding: 8px 10px; font-size: 14px; }
-  img { width: 100%; height: auto; background: #000; display: block; }
+  .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  figure.panel { margin: 0; background: #1c2128; border: 1px solid #30363d; display: flex; flex-direction: column; }
+  .panel-toolbar { display: flex; gap: 8px; align-items: center; padding: 8px 10px; border-bottom: 1px solid #30363d; }
+  .panel-toolbar select { flex: 1; min-width: 0; }
+  .panel-toolbar .panel-path { font-size: 12px; color: #b7b0a4; white-space: nowrap; }
+  figcaption { padding: 8px 10px; font-size: 13px; color: #b7b0a4; }
+  .panel-stage { position: relative; background: #000; }
+  .panel-stage img, #mesh-view {
+    width: 100%; aspect-ratio: 4 / 3; object-fit: contain; background: #000; display: block;
+  }
+  .panel-stage .mesh-host[hidden], .panel-stage img[hidden] { display: none !important; }
+  #mesh-park { position: absolute; width: 0; height: 0; overflow: hidden; pointer-events: none; }
   .bars, .settings { display: grid; gap: 10px 16px; }
   .bars { grid-template-columns: 1fr 1fr; }
   .settings { grid-template-columns: repeat(4, minmax(0, 1fr)); align-items: end; }
@@ -275,9 +443,22 @@ def _page() -> str:
   input, select, button { font: inherit; padding: 6px 8px; background: #0d1117; color: #e7e1d8; border: 1px solid #30363d; }
   button { cursor: pointer; }
   button.on { background: #d4a017; color: #121417; border-color: #d4a017; }
-  .servo { display: flex; gap: 12px; align-items: center; }
+  .servo { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
+  .servo label.link { flex-direction: row; align-items: center; gap: 8px; margin: 0; color: #e7e1d8; }
+  .servo button:disabled { opacity: 0.45; cursor: not-allowed; }
   .wide { grid-column: span 4; display: flex; gap: 8px; align-items: center; }
   #status, #apply { color: #8fbc8f; }
+  .mesh-wrap { position: relative; background: #000; width: 100%; }
+  #mesh-view { touch-action: none; height: auto; }
+  .mesh-hud {
+    position: absolute; left: 8px; top: 8px; z-index: 1;
+    padding: 6px 8px; font: 11px/1.4 ui-monospace, "Cascadia Mono", monospace;
+    color: #e7e1d8; background: rgba(13, 17, 23, 0.78); border: 1px solid #30363d;
+    pointer-events: none; white-space: pre;
+  }
+  .mesh-hud .x { color: #ff6b6b; }
+  .mesh-hud .y { color: #6bff95; }
+  .mesh-hud .z { color: #6ba8ff; }
   @media (max-width: 900px) {
     .grid, .bars, .settings { grid-template-columns: 1fr; }
     .wide { grid-column: auto; flex-wrap: wrap; }
@@ -290,16 +471,43 @@ def _page() -> str:
   <h1>Arducam TOF 工業串流</h1>
   <p id="status">連線中</p>
 </header>
-<main class="grid">
-  <figure><img alt="深度" src="/stream/depth"><figcaption>深度　<code>/stream/depth</code></figcaption></figure>
-  <figure><img alt="置信度" src="/stream/confidence"><figcaption>置信度　<code>/stream/confidence</code></figcaption></figure>
-  <figure><img alt="振幅" src="/stream/amplitude"><figcaption>振幅　<code>/stream/amplitude</code></figcaption></figure>
+<div id="mesh-park">
+  <div class="mesh-wrap" id="mesh-root">
+    <canvas id="mesh-view"></canvas>
+    <div class="mesh-hud" id="mesh-hud">鏡頭與座標載入中…</div>
+  </div>
+</div>
+<main class="grid" id="view-grid">
+  <figure class="panel" data-panel="0">
+    <div class="panel-toolbar">
+      <select class="view-select" aria-label="左視窗效果"></select>
+      <span class="panel-path"></span>
+    </div>
+    <div class="panel-stage">
+      <img class="stream-view" alt="預覽">
+      <div class="mesh-host" hidden></div>
+    </div>
+    <figcaption class="panel-caption">選擇顯示效果</figcaption>
+  </figure>
+  <figure class="panel" data-panel="1">
+    <div class="panel-toolbar">
+      <select class="view-select" aria-label="右視窗效果"></select>
+      <span class="panel-path"></span>
+    </div>
+    <div class="panel-stage">
+      <img class="stream-view" alt="預覽">
+      <div class="mesh-host" hidden></div>
+    </div>
+    <figcaption class="panel-caption">選擇顯示效果</figcaption>
+  </figure>
 </main>
 <section>
-  <h2>伺服開關</h2>
+  <h2>遮片／TOF</h2>
   <div class="servo">
-    <button type="button" id="servo">關 0°</button>
-    <span id="servo-note">開 180°／關 0°　BOARD pin 12</span>
+    <label class="link"><input type="checkbox" id="link-mode" checked> 聯動</label>
+    <button type="button" id="shutter-btn">遮片關</button>
+    <button type="button" id="tof-btn">TOF 關</button>
+    <span id="servo-note">聯動開啟時：開遮片→開 TOF，關遮片→先關 TOF 再關蓋。取消勾選可單獨開關。BOARD pin 12</span>
   </div>
 </section>
 <section>
@@ -329,7 +537,104 @@ def _page() -> str:
     </div>
   </form>
 </section>
-<script>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+<script type="module">
+import * as THREE from "three";
+import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+
+const VIEW_OPTIONS = [
+  {id: "depth", label: "深度", path: "/stream/depth", caption: "深度即時串流"},
+  {id: "confidence", label: "置信度", path: "/stream/confidence", caption: "置信度即時串流"},
+  {id: "amplitude", label: "振幅", path: "/stream/amplitude", caption: "振幅即時串流"},
+  {id: "mesh", label: "即時深度網格", path: "/api/v1/mesh", caption: "紅 X／綠 Y／藍 Z　拖曳旋轉　滾輪縮放"}
+];
+const DEFAULT_VIEWS = ["depth", "mesh"];
+const meshRoot = document.querySelector("#mesh-root");
+const meshPark = document.querySelector("#mesh-park");
+let meshStatsText = "等待網格…";
+
+function viewById(id) {
+  return VIEW_OPTIONS.find((item) => item.id === id) || VIEW_OPTIONS[0];
+}
+function meshVisible() {
+  return [...document.querySelectorAll(".panel .view-select")].some((select) => select.value === "mesh");
+}
+function activeMeshCaption() {
+  const panel = [...document.querySelectorAll(".panel")].find((el) => el.querySelector(".view-select").value === "mesh");
+  return panel ? panel.querySelector(".panel-caption") : null;
+}
+function setMeshStats(text) {
+  meshStatsText = text;
+  const caption = activeMeshCaption();
+  if (caption) caption.textContent = text;
+}
+function applyPanelView(panel, viewId) {
+  const view = viewById(viewId);
+  const select = panel.querySelector(".view-select");
+  const img = panel.querySelector(".stream-view");
+  const host = panel.querySelector(".mesh-host");
+  const path = panel.querySelector(".panel-path");
+  const caption = panel.querySelector(".panel-caption");
+  select.value = view.id;
+  path.textContent = view.path;
+  if (view.id === "mesh") {
+    img.hidden = true;
+    img.removeAttribute("src");
+    host.hidden = false;
+    host.appendChild(meshRoot);
+    caption.textContent = meshStatsText || view.caption;
+  } else {
+    if (meshRoot.parentElement === host) meshPark.appendChild(meshRoot);
+    host.hidden = true;
+    img.hidden = false;
+    if (img.getAttribute("src") !== view.path) img.src = view.path;
+    caption.textContent = view.caption;
+  }
+}
+function syncPanels(changedPanel) {
+  const panels = [...document.querySelectorAll(".panel")];
+  // Prefer the panel that just chose mesh; otherwise the first mesh selection keeps the canvas.
+  let meshOwner = changedPanel && changedPanel.querySelector(".view-select").value === "mesh"
+    ? changedPanel
+    : panels.find((panel) => panel.querySelector(".view-select").value === "mesh");
+  for (const panel of panels) {
+    const id = panel.querySelector(".view-select").value;
+    if (id === "mesh" && panel !== meshOwner) {
+      // Keep selection, but only one panel can host the WebGL canvas.
+      applyPanelView(panel, id);
+      if (meshOwner) {
+        panel.querySelector(".panel-caption").textContent = "網格已在另一視窗顯示";
+        panel.querySelector(".mesh-host").hidden = true;
+        panel.querySelector(".stream-view").hidden = true;
+      }
+      continue;
+    }
+    applyPanelView(panel, id);
+  }
+}
+function initViewPanels() {
+  const panels = [...document.querySelectorAll(".panel")];
+  panels.forEach((panel, index) => {
+    const select = panel.querySelector(".view-select");
+    for (const view of VIEW_OPTIONS) select.add(new Option(view.label, view.id));
+    const saved = localStorage.getItem(`tof-view-${index}`);
+    select.value = VIEW_OPTIONS.some((view) => view.id === saved) ? saved : DEFAULT_VIEWS[index];
+    select.addEventListener("change", () => {
+      localStorage.setItem(`tof-view-${index}`, select.value);
+      syncPanels(panel);
+    });
+  });
+  syncPanels();
+}
+initViewPanels();
+
 const BARS = [
   {key: "min_range_mm", label: "min-range", min: 0, max: 6000, step: 1, unit: "mm"},
   {key: "max_range_mm", label: "max-range", min: 0, max: 6000, step: 1, unit: "mm"},
@@ -337,7 +642,9 @@ const BARS = [
   {key: "confidence", label: "confidence", min: 0, max: 255, step: 1, unit: ""},
   {key: "amplitude_threshold", label: "amplitude", min: 0, max: 16, step: 1, unit: "", amplitude: true},
   {key: "gain", label: "gain x10", min: 0, max: 800, step: 1, scale: 10, unit: "", hint: "0 = 自動"},
-  {key: "gamma", label: "gamma x10", min: 1, max: 25, step: 1, scale: 10, unit: ""}
+  {key: "gamma", label: "gamma x10", min: 1, max: 25, step: 1, scale: 10, unit: ""},
+  {key: "mesh_stride", label: "mesh-stride", min: 1, max: 8, step: 1, unit: ""},
+  {key: "mesh_max_edge_mm", label: "mesh-edge", min: 1, max: 500, step: 1, unit: "mm"}
 ];
 const SETTINGS = ["range_mm", "colormap", "hflip", "vflip", "roi_x", "roi_y", "roi_w", "roi_h", "jpeg_quality", "preview_scale"];
 const maps = ["rainbow", "jet", "turbo", "bone", "ocean", "gray"];
@@ -476,64 +783,240 @@ async function tick() {
   const response = await fetch("/api/v1/measure");
   const payload = await response.json();
   const camera = payload.camera || {};
+  const power = camera.power || camera.source || "-";
   document.querySelector("#status").textContent =
-    `來源 ${camera.source || "-"}　${camera.width || "-"}x${camera.height || "-"}　${camera.fps || 0} fps`;
+    `TOF ${power}　${camera.width || "-"}x${camera.height || "-"}　${camera.fps || 0} fps`;
   const measure = payload.measure || {};
   const mean = measure.mean_mm == null ? "無有效距離" : `${measure.mean_mm.toFixed(1)} mm`;
   document.querySelector("#measure").textContent =
     `ROI 平均 ${mean}　有效像素 ${(measure.valid_ratio * 100 || 0).toFixed(0)}%`;
+  try {
+    const shutter = await fetch("/api/v1/servo");
+    if (shutter.ok) paintShutter(await shutter.json());
+  } catch (_) {}
 }
-function paintServo(servo) {
-  const button = document.querySelector("#servo");
+function paintShutter(payload) {
+  const shutterBtn = document.querySelector("#shutter-btn");
+  const tofBtn = document.querySelector("#tof-btn");
+  const linkBox = document.querySelector("#link-mode");
   const note = document.querySelector("#servo-note");
-  if (!servo) return;
-  button.classList.toggle("on", !!servo.on);
-  button.textContent = servo.on ? "開 180°" : "關 0°";
-  if (servo.error && !servo.ready) note.textContent = servo.error;
-  else note.textContent = servo.on ? "目前 180°，再按一次回到 0°" : "目前 0°，再按一次轉到 180°";
+  if (!payload) return;
+  const servo = payload.servo || {};
+  const power = (payload.power || {}).power || payload.camera?.power || "off";
+  const open = !!payload.shutter_open || !!servo.on;
+  const linked = payload.link !== false;
+  const tofLabel = ({on: "開", starting: "啟動中", off: "關", error: "錯誤", stopping: "關閉中"})[power] || power;
+  const tofOn = power === "on" || power === "starting";
+  linkBox.checked = linked;
+  shutterBtn.classList.toggle("on", open);
+  shutterBtn.textContent = open ? "遮片開" : "遮片關";
+  tofBtn.classList.toggle("on", tofOn);
+  tofBtn.textContent = `TOF ${tofLabel}`;
+  tofBtn.disabled = linked;
+  if (servo.error && !servo.ready) {
+    note.textContent = servo.error;
+  } else if (power === "error") {
+    note.textContent = (payload.power && payload.power.detail) || payload.camera?.detail || "TOF 啟動失敗";
+  } else if (linked) {
+    note.textContent = open
+      ? "聯動中：遮片已開，TOF 跟隨開啟；關遮片會先關 TOF"
+      : "聯動中：遮片已關，TOF 跟隨關閉；開遮片會自動開 TOF";
+  } else {
+    note.textContent = `獨立模式：遮片 ${open ? "開" : "關"}，TOF ${tofLabel}，可分開操作`;
+  }
 }
 async function loadServo() {
   const response = await fetch("/api/v1/servo");
-  paintServo((await response.json()).servo);
+  paintShutter(await response.json());
 }
-async function toggleServo() {
-  const response = await fetch("/api/v1/servo", {method: "POST"});
+async function postServo(body) {
+  const note = document.querySelector("#servo-note");
+  note.textContent = "切換中…";
+  const response = await fetch("/api/v1/servo", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify(body)
+  });
   const payload = await response.json();
-  paintServo(payload.servo);
-  if (!response.ok) document.querySelector("#servo-note").textContent = payload.error;
+  paintShutter(payload);
+  if (!response.ok) note.textContent = payload.error || "切換失敗";
 }
+async function toggleShutter() {
+  const open = document.querySelector("#shutter-btn").classList.contains("on");
+  await postServo({shutter: !open});
+}
+async function toggleTof() {
+  if (document.querySelector("#link-mode").checked) return;
+  const on = document.querySelector("#tof-btn").classList.contains("on");
+  await postServo({tof: !on});
+}
+async function setLinkMode() {
+  await postServo({link: document.querySelector("#link-mode").checked});
+}
+
+const canvas = document.querySelector("#mesh-view");
+const meshHud = document.querySelector("#mesh-hud");
+const renderer = new THREE.WebGLRenderer({canvas, antialias: true});
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+renderer.setClearColor(0x0d1117, 1);
+const scene = new THREE.Scene();
+const camera3d = new THREE.PerspectiveCamera(50, 1, 0.01, 20);
+camera3d.position.set(0, -0.15, -0.05);
+camera3d.up.set(0, -1, 0);
+const controls = new OrbitControls(camera3d, canvas);
+controls.target.set(0, 0, 0.8);
+controls.enableDamping = true;
+controls.update();
+scene.add(new THREE.AmbientLight(0xffffff, 0.85));
+const keyLight = new THREE.DirectionalLight(0xffffff, 0.55);
+keyLight.position.set(0.4, -0.8, -0.2);
+scene.add(keyLight);
+const geometry = new THREE.BufferGeometry();
+const material = new THREE.MeshStandardMaterial({
+  vertexColors: true,
+  side: THREE.DoubleSide,
+  flatShading: true,
+  metalness: 0.05,
+  roughness: 0.85
+});
+const mesh = new THREE.Mesh(geometry, material);
+scene.add(mesh);
+
+const axes = new THREE.AxesHelper(0.25);
+scene.add(axes);
+const sensorGroup = new THREE.Group();
+sensorGroup.name = "tof-sensor";
+const sensorBody = new THREE.Mesh(
+  new THREE.BoxGeometry(0.04, 0.03, 0.02),
+  new THREE.MeshStandardMaterial({color: 0xd4a017, metalness: 0.2, roughness: 0.45})
+);
+sensorBody.position.set(0, 0, -0.01);
+sensorGroup.add(sensorBody);
+const frustum = new THREE.LineSegments(
+  new THREE.BufferGeometry().setFromPoints([
+    new THREE.Vector3(0, 0, 0), new THREE.Vector3(-0.08, -0.06, 0.18),
+    new THREE.Vector3(0, 0, 0), new THREE.Vector3(0.08, -0.06, 0.18),
+    new THREE.Vector3(0, 0, 0), new THREE.Vector3(-0.08, 0.06, 0.18),
+    new THREE.Vector3(0, 0, 0), new THREE.Vector3(0.08, 0.06, 0.18),
+    new THREE.Vector3(-0.08, -0.06, 0.18), new THREE.Vector3(0.08, -0.06, 0.18),
+    new THREE.Vector3(0.08, -0.06, 0.18), new THREE.Vector3(0.08, 0.06, 0.18),
+    new THREE.Vector3(0.08, 0.06, 0.18), new THREE.Vector3(-0.08, 0.06, 0.18),
+    new THREE.Vector3(-0.08, 0.06, 0.18), new THREE.Vector3(-0.08, -0.06, 0.18)
+  ]),
+  new THREE.LineBasicMaterial({color: 0xd4a017})
+);
+sensorGroup.add(frustum);
+scene.add(sensorGroup);
+
+let meshBusy = false;
+let framed = false;
+
+function fmtMm(meters) {
+  return (meters * 1000).toFixed(1);
+}
+function updateHud() {
+  const t = controls.target;
+  meshHud.innerHTML =
+    `鏡頭原點 <span class="x">X</span> <span class="y">Y</span> <span class="z">Z</span> = 0 / 0 / 0 mm<br>` +
+    `視線方向 +<span class="z">Z</span>　軸長 250 mm<br>` +
+    `視點中心 <span class="x">X</span> ${fmtMm(t.x)}  <span class="y">Y</span> ${fmtMm(t.y)}  <span class="z">Z</span> ${fmtMm(t.z)} mm`;
+}
+function resizeMesh() {
+  const width = canvas.clientWidth || 640;
+  const height = canvas.clientHeight || 360;
+  if (canvas.width !== width || canvas.height !== height) {
+    renderer.setSize(width, height, false);
+    camera3d.aspect = width / Math.max(height, 1);
+    camera3d.updateProjectionMatrix();
+  }
+}
+function animate() {
+  resizeMesh();
+  controls.update();
+  updateHud();
+  renderer.render(scene, camera3d);
+  requestAnimationFrame(animate);
+}
+function parseMesh(buffer) {
+  const view = new DataView(buffer);
+  if (view.byteLength < 28) throw new Error("網格資料太短");
+  const magic = String.fromCharCode(view.getUint8(0), view.getUint8(1), view.getUint8(2), view.getUint8(3));
+  if (magic !== "TOFM") throw new Error("網格格式不正確");
+  const version = view.getUint16(4, true);
+  if (version !== 1) throw new Error("不支援的網格版本");
+  const width = view.getUint16(6, true);
+  const height = view.getUint32(8, true);
+  const vertexCount = view.getUint32(12, true);
+  const triangleCount = view.getUint32(16, true);
+  const seq = view.getUint32(20, true);
+  let offset = 28;
+  const positions = new Float32Array(buffer, offset, vertexCount * 3);
+  offset += vertexCount * 12;
+  const colors = new Uint8Array(buffer, offset, vertexCount * 3);
+  offset += vertexCount * 3;
+  offset += (4 - (offset % 4)) % 4;
+  const indices = new Uint32Array(buffer, offset, triangleCount * 3);
+  return {width, height, vertexCount, triangleCount, seq, positions, colors, indices};
+}
+function applyMesh(parsed, elapsedMs) {
+  const pos = parsed.positions.slice();
+  const col = new Float32Array(parsed.vertexCount * 3);
+  for (let i = 0; i < parsed.colors.length; i++) col[i] = parsed.colors[i] / 255;
+  const idx = parsed.indices.slice();
+  geometry.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+  geometry.setAttribute("color", new THREE.BufferAttribute(col, 3));
+  geometry.setIndex(new THREE.BufferAttribute(idx, 1));
+  geometry.computeVertexNormals();
+  geometry.computeBoundingSphere();
+  if (!framed && parsed.vertexCount > 0 && geometry.boundingSphere) {
+    const sphere = geometry.boundingSphere;
+    controls.target.copy(sphere.center);
+    const distance = Math.max(sphere.radius * 2.4, 0.35);
+    camera3d.position.set(sphere.center.x, sphere.center.y - distance * 0.2, sphere.center.z - distance);
+    controls.update();
+    framed = true;
+  }
+  setMeshStats(
+    `頂點 ${parsed.vertexCount}　三角面 ${parsed.triangleCount}　幀 #${parsed.seq}　${elapsedMs.toFixed(0)} ms　${parsed.width}x${parsed.height}`
+  );
+}
+async function pollMesh() {
+  if (!meshVisible() || meshBusy) return;
+  meshBusy = true;
+  const started = performance.now();
+  try {
+    const response = await fetch("/api/v1/mesh", {cache: "no-store"});
+    if (!response.ok) {
+      setMeshStats("尚未收到深度幀");
+      return;
+    }
+    const buffer = await response.arrayBuffer();
+    applyMesh(parseMesh(buffer), performance.now() - started);
+  } catch (error) {
+    setMeshStats(String(error.message || error));
+  } finally {
+    meshBusy = false;
+  }
+}
+
 document.querySelector("#settings").addEventListener("submit", save);
 document.querySelectorAll("[data-preset]").forEach((button) => {
   button.addEventListener("click", () => preset(button.dataset.preset));
 });
-document.querySelector("#servo").addEventListener("click", toggleServo);
+document.querySelector("#shutter-btn").addEventListener("click", toggleShutter);
+document.querySelector("#tof-btn").addEventListener("click", toggleTof);
+document.querySelector("#link-mode").addEventListener("change", setLinkMode);
 load();
 loadServo();
 tick();
 setInterval(tick, 1000);
+pollMesh();
+setInterval(pollMesh, 120);
+animate();
 </script>
 </body>
 </html>
 """
-
-
-def _wait_until_camera_ready(gateway: Gateway, timeout: float = 20.0) -> bool:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        _, _, status = gateway.hub.snapshot()
-        source = status.get("source")
-        if source == "error":
-            print(status.get("detail") or "camera open failed", file=sys.stderr, flush=True)
-            return False
-        if source == "arducam":
-            print(
-                f"camera ready {status.get('width')}x{status.get('height')}",
-                flush=True,
-            )
-            return True
-        time.sleep(0.1)
-    print("timed out waiting for frames. Stop ./example first; it keeps the camera open.", file=sys.stderr, flush=True)
-    return False
 
 
 def main() -> None:
@@ -563,13 +1046,11 @@ def main() -> None:
     if not args.simulate:
         print(f"same open path as ./example -d {args.device} --depth", flush=True)
     gateway.start()
-    if not args.simulate and not _wait_until_camera_ready(gateway):
-        gateway.stop()
-        sys.exit(1)
+    print("shutter closed / TOF off — open shutter on the page to start the camera", flush=True)
     server = ThreadingHTTPServer((args.host, args.port), make_handler(gateway))
     print(f"TOF gateway http://{args.host}:{args.port}", flush=True)
     print("  /stream/depth  /stream/confidence  /stream/amplitude", flush=True)
-    print("  GET/PATCH /api/v1/params", flush=True)
+    print("  GET /api/v1/mesh  POST /api/v1/servo  GET/PATCH /api/v1/params", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

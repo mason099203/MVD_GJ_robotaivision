@@ -22,6 +22,10 @@ class FrameHub:
         self.seq = 0
         self.jpeg = {name: b"" for name in STREAMS}
         self.measure = {}
+        self.depth = None
+        self.confidence = None
+        self.amplitude = None
+        self.intrinsics = {}
         self.status = {
             "source": "starting",
             "width": 0,
@@ -29,12 +33,33 @@ class FrameHub:
             "fps": 0.0,
             "hardware": {},
             "amplitude_source": "frame",
+            "intrinsics": {},
         }
 
-    def publish(self, jpeg: dict[str, bytes], measure: dict, status: dict) -> None:
+    def publish(
+        self,
+        jpeg: dict[str, bytes],
+        measure: dict,
+        status: dict,
+        *,
+        depth: np.ndarray | None = None,
+        confidence: np.ndarray | None = None,
+        amplitude: np.ndarray | None = None,
+        intrinsics: dict | None = None,
+    ) -> None:
         with self._cond:
             self.jpeg = jpeg
             self.measure = measure
+            if depth is not None:
+                self.depth = depth
+            if confidence is not None:
+                self.confidence = confidence
+            if amplitude is not None:
+                self.amplitude = amplitude
+            if intrinsics is not None:
+                self.intrinsics = dict(intrinsics)
+                status = dict(status)
+                status["intrinsics"] = dict(intrinsics)
             self.status = status
             self.seq += 1
             self._cond.notify_all()
@@ -49,6 +74,19 @@ class FrameHub:
         with self._cond:
             return dict(self.jpeg), dict(self.measure), dict(self.status)
 
+    def snapshot_raw(self) -> dict | None:
+        with self._cond:
+            if self.depth is None or self.confidence is None or self.amplitude is None:
+                return None
+            return {
+                "seq": self.seq,
+                "depth": self.depth.copy(),
+                "confidence": self.confidence.copy(),
+                "amplitude": self.amplitude.copy(),
+                "intrinsics": dict(self.intrinsics),
+                "status": dict(self.status),
+            }
+
 
 class CameraWorker(threading.Thread):
     def __init__(self, hub: FrameHub, params: Params, params_lock: threading.Lock, options: dict) -> None:
@@ -58,6 +96,12 @@ class CameraWorker(threading.Thread):
         self.params_lock = params_lock
         self.options = options
         self._stop = threading.Event()
+        self._enabled = threading.Event()
+        self._session_done = threading.Event()
+        self._session_done.set()
+        self._state_lock = threading.Lock()
+        self._power = "off"
+        self._detail = None
         self._applied = {
             "range_mm": None,
             "exposure": None,
@@ -66,39 +110,89 @@ class CameraWorker(threading.Thread):
         }
         self._hardware_flip = False
         self._hardware_status: dict = {}
+        self._intrinsics: dict = {}
 
     def stop(self) -> None:
+        self._enabled.clear()
         self._stop.set()
 
-    def run(self) -> None:
-        try:
-            if self.options.get("simulate"):
-                self._run_simulated()
-            else:
-                self._run_arducam()
-        except Exception as exc:
-            self.hub.publish(
-                {},
-                {},
-                {
-                    "source": "error",
-                    "detail": _startup_error(exc),
-                    "fps": 0.0,
-                    "hardware": {},
-                    "amplitude_source": "none",
-                },
-            )
+    def enable(self) -> None:
+        self._enabled.set()
 
-    def _run_simulated(self) -> None:
+    def disable(self, wait: bool = True, timeout: float = 8.0) -> None:
+        self._enabled.clear()
+        if wait:
+            self._session_done.wait(timeout)
+
+    def is_enabled(self) -> bool:
+        return self._enabled.is_set()
+
+    def power_status(self) -> dict:
+        with self._state_lock:
+            return {
+                "power": self._power,
+                "enabled": self._enabled.is_set(),
+                "detail": self._detail,
+            }
+
+    def _set_power(self, power: str, detail: str | None = None) -> None:
+        with self._state_lock:
+            self._power = power
+            self._detail = detail
+
+    def run(self) -> None:
+        self._publish_idle("off")
+        while not self._stop.is_set():
+            while not self._enabled.is_set() and not self._stop.is_set():
+                self._set_power("off")
+                self._publish_idle("off")
+                self._stop.wait(0.25)
+            if self._stop.is_set():
+                break
+            self._session_done.clear()
+            self._set_power("starting")
+            self._publish_idle("starting")
+            try:
+                if self.options.get("simulate"):
+                    self._stream_simulated_session()
+                else:
+                    self._stream_arducam_session()
+                if self._enabled.is_set() and not self._stop.is_set():
+                    self._set_power("on")
+                else:
+                    self._set_power("off")
+                    self._publish_idle("off")
+            except Exception as exc:
+                detail = _startup_error(exc)
+                self._set_power("error", detail)
+                self._enabled.clear()
+                self.hub.publish(
+                    {},
+                    {},
+                    {
+                        "source": "error",
+                        "detail": detail,
+                        "fps": 0.0,
+                        "hardware": {},
+                        "amplitude_source": "none",
+                        "power": "error",
+                    },
+                )
+            finally:
+                self._session_done.set()
+
+    def _stream_simulated_session(self) -> None:
         width, height = 240, 180
         frames = 0
         window = time.monotonic()
         fps = 0.0
-        while not self._stop.is_set():
+        self._set_power("on")
+        while self._enabled.is_set() and not self._stop.is_set():
             started = time.monotonic()
             with self.params_lock:
                 params = self.params.copy()
             depth, confidence, amplitude = _synthetic(width, height, params, started)
+            self._intrinsics = _default_intrinsics(width, height)
             self._publish(depth, confidence, amplitude, params, True, "simulate", fps, {})
             frames += 1
             now = time.monotonic()
@@ -110,7 +204,7 @@ class CameraWorker(threading.Thread):
             if delay > 0:
                 self._stop.wait(delay)
 
-    def _run_arducam(self) -> None:
+    def _stream_arducam_session(self) -> None:
         import ArducamDepthCamera as ac
 
         cam = ac.ArducamCamera()
@@ -123,19 +217,23 @@ class CameraWorker(threading.Thread):
                 f"Present video nodes: {nodes}. "
                 "This is the same V4L2 index as ./example -d N --depth."
             )
-        self._configure_before_start(cam, ac)
-        started = cam.start(ac.FrameType.DEPTH)
-        if not _succeeded(started):
-            cam.close()
-            raise RuntimeError(f"相機無法切換到深度模式，SDK 回傳 {_describe(started)}")
-
-        self._read_initial(cam, ac)
-        frames = 0
-        window = time.monotonic()
-        fps = 0.0
-        amplitude_source = "frame"
         try:
-            while not self._stop.is_set():
+            self._configure_before_start(cam, ac)
+            started = cam.start(ac.FrameType.DEPTH)
+            if not _succeeded(started):
+                raise RuntimeError(f"相機無法切換到深度模式，SDK 回傳 {_describe(started)}")
+
+            self._read_initial(cam, ac)
+            info = cam.getCameraInfo()
+            width = int(getattr(info, "width", 0) or 0)
+            height = int(getattr(info, "height", 0) or 0)
+            self._intrinsics = _read_intrinsics(cam, ac, width, height)
+            frames = 0
+            window = time.monotonic()
+            fps = 0.0
+            amplitude_source = "frame"
+            self._set_power("on")
+            while self._enabled.is_set() and not self._stop.is_set():
                 with self.params_lock:
                     params = self.params.copy()
                 hardware = self._apply_controls(cam, ac, params)
@@ -156,6 +254,9 @@ class CameraWorker(threading.Thread):
                         amplitude_source = "confidence_fallback"
                     else:
                         amplitude_source = "frame"
+                    self._intrinsics = _read_intrinsics(
+                        cam, ac, int(depth.shape[1]), int(depth.shape[0])
+                    )
                 finally:
                     cam.releaseFrame(frame)
 
@@ -177,8 +278,14 @@ class CameraWorker(threading.Thread):
                     frames = 0
                     window = now
         finally:
-            cam.stop()
-            cam.close()
+            try:
+                cam.stop()
+            except Exception:
+                pass
+            try:
+                cam.close()
+            except Exception:
+                pass
 
     def _open(self, cam, ac, device: int):
         cfg = self.options.get("cfg")
@@ -280,17 +387,40 @@ class CameraWorker(threading.Thread):
             name: encode_jpeg(image, params.jpeg_quality)
             for name, image in views.items()
         }
+        frame_w = width or int(depth.shape[1])
+        frame_h = height or int(depth.shape[0])
+        intrinsics = self._intrinsics or _default_intrinsics(frame_w, frame_h)
         self.hub.publish(
             jpeg,
             measure,
             {
                 "source": source,
-                "width": width or int(depth.shape[1]),
-                "height": height or int(depth.shape[0]),
+                "width": frame_w,
+                "height": frame_h,
                 "fps": round(fps, 1),
                 "hardware": hardware,
                 "amplitude_source": amplitude_source,
                 "software_flip": software_flip,
+                "power": "on",
+            },
+            depth=depth,
+            confidence=confidence,
+            amplitude=amplitude,
+            intrinsics=intrinsics,
+        )
+
+    def _publish_idle(self, power: str) -> None:
+        self.hub.publish(
+            {},
+            {},
+            {
+                "source": power,
+                "width": 0,
+                "height": 0,
+                "fps": 0.0,
+                "hardware": {},
+                "amplitude_source": "none",
+                "power": power,
             },
         )
 
@@ -303,6 +433,35 @@ def _control(cam, ac, name: str):
         return cam.getControl(control)
     except Exception:
         return None
+
+
+def _default_intrinsics(width: int, height: int) -> dict:
+    width = max(int(width), 1)
+    height = max(int(height), 1)
+    fx = float(width) * 0.9
+    return {
+        "fx": fx,
+        "fy": fx,
+        "cx": width * 0.5,
+        "cy": height * 0.5,
+    }
+
+
+def _read_intrinsics(cam, ac, width: int, height: int) -> dict:
+    defaults = _default_intrinsics(width, height)
+    fx = _control(cam, ac, "INTRINSIC_FX")
+    fy = _control(cam, ac, "INTRINSIC_FY")
+    cx = _control(cam, ac, "INTRINSIC_CX")
+    cy = _control(cam, ac, "INTRINSIC_CY")
+    if not isinstance(fx, (int, float)) or fx <= 0:
+        return defaults
+    # Arducam SDK stores intrinsics scaled by 100.
+    return {
+        "fx": float(fx) / 100.0,
+        "fy": float(fy) / 100.0 if isinstance(fy, (int, float)) and fy > 0 else defaults["fy"],
+        "cx": float(cx) / 100.0 if isinstance(cx, (int, float)) else defaults["cx"],
+        "cy": float(cy) / 100.0 if isinstance(cy, (int, float)) else defaults["cy"],
+    }
 
 
 def _set_control(cam, ac, name: str, value) -> bool:
