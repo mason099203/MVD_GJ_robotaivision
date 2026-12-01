@@ -1,0 +1,334 @@
+{
+  "objects": [
+    {
+      "id": "1264422e5c3041aa991b7cb93761d6c3",
+      "name": "001",
+      "created_at": "2026-12-01T08:31:44+00:00",
+      "updated_at": "2026-12-01T08:33:48+00:00",
+      "max_correction_mm": 5.0,
+      "corrections": {},
+      "views": [
+        {
+          "id": "d08a3795a7564e7bbdb125572ce9a1bb",
+          "name": "位置 1",
+          "captured_at": "2026-12-01T08:33:48+00:00",
+          "params": {
+            "range_mm": 4000,
+            "confidence": 30,
+            "amplitude_threshold": 0.0,
+            "exposure": 800,
+            "hflip": false,
+            "vflip": false,
+            "min_range_mm": 200,
+            "max_range_mm": 999,
+            "gain": 0.0,
+            "gamma": 1.7,
+            "colormap": "rainbow",
+            "jpeg_quality": 80,
+            "preview_scale": 4,
+            "roi_x": 80,
+            "roi_y": 60,
+            "roi_w": 80,
+            "roi_h": 60,
+            "mesh_stride": 2,
+            "mesh_max_edge_mm": 50.0
+          },
+          "point": {
+            "u": 134,
+            "v": 55,
+            "distance_mm": 409.67,
+            "x_mm": 30.0,
+            "y_mm": -75.55,
+            "z_mm": 409.67,
+            "intrinsics": {
+              "fx": 190.92,
+              "fy": 191.25,
+              "cx": 120.0,
+              "cy": 90.0
+            },
+            "frame": {
+              "width": 240,
+              "height": 180
+            }
+          },
+          "image": {
+            "captured_at": "2026-12-01T08:33:48+00:00",
+            "width_px": 240,
+            "center_u": 133.98,
+            "center_v": 54.73,
+            "distance_mm": 409.67,
+            "fx": 190.92,
+            "fy": 191.25,
+            "frame": {
+              "width": 240,
+              "height": 180
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "28d95cee9e83421483ed4becfff2aff1",
+      "name": "002",
+      "created_at": "2026-12-01T08:44:35+00:00",
+      "updated_at": "2026-12-01T08:47:34+00:00",
+      "max_correction_mm": 5.0,
+      "corrections": {
+        "0": {
+          "dx_mm": 0.148,
+          "dy_mm": 0.424,
+          "dz_mm": 0.0,
+          "corrected_at": "2026-12-01T08:45:13+00:00"
+        },
+        "1": {
+          "dx_mm": 2.055,
+          "dy_mm": 1.968,
+          "dz_mm": 0.0,
+          "corrected_at": "2026-12-01T08:47:31+00:00"
+        },
+        "2": {
+          "dx_mm": 0.993,
+          "dy_mm": 1.68,
+          "dz_mm": -3.404,
+          "corrected_at": "2026-12-01T08:47:32+00:00"
+        },
+        "3": {
+          "dx_mm": 1.894,
+          "dy_mm": 1.648,
+          "dz_mm": -1.424,
+          "corrected_at": "2026-12-01T08:47:34+00:00"
+        }
+      },
+      "views": [
+        {
+          "id": "8e6e7c67d6604841bb07476db5a3cb95",
+          "name": "位置 1",
+          "captured_at": "2026-12-01T08:47:25+00:00",
+          "params": {
+            "range_mm": 4000,
+            "confidence": 30,
+            "amplitude_threshold": 0.0,
+            "exposure": 800,
+            "hflip": false,
+            "vflip": false,
+            "min_range_mm": 200,
+            "max_range_mm": 999,
+            "gain": 0.0,
+            "gamma": 1.7,
+            "colormap": "rainbow",
+            "jpeg_quality": 80,
+            "preview_scale": 4,
+            "roi_x": 80,
+            "roi_y": 60,
+            "roi_w": 80,
+            "roi_h": 60,
+            "mesh_stride": 2,
+            "mesh_max_edge_mm": 50.0
+          },
+          "point": {
+            "u": 134,
+            "v": 55,
+            "distance_mm": 417.43,
+            "x_mm": 31.36,
+            "y_mm": -75.95,
+            "z_mm": 417.43,
+            "intrinsics": {
+              "fx": 190.92,
+              "fy": 191.25,
+              "cx": 120.0,
+              "cy": 90.0
+            },
+            "frame": {
+              "width": 240,
+              "height": 180
+            }
+          },
+          "image": {
+            "captured_at": "2026-12-01T08:47:25+00:00",
+            "width_px": 240,
+            "center_u": 134.34,
+            "center_v": 55.2,
+            "distance_mm": 417.43,
+            "fx": 190.92,
+            "fy": 191.25,
+            "frame": {
+              "width": 240,
+              "height": 180
+            }
+          }
+        },
+        {
+          "id": "9861a6debdd746a19f76611aff3ef713",
+          "name": "位置 2",
+          "captured_at": "2026-12-01T08:44:51+00:00",
+          "params": {
+            "range_mm": 4000,
+            "confidence": 30,
+            "amplitude_threshold": 0.0,
+            "exposure": 800,
+            "hflip": false,
+            "vflip": false,
+            "min_range_mm": 200,
+            "max_range_mm": 999,
+            "gain": 0.0,
+            "gamma": 1.7,
+            "colormap": "rainbow",
+            "jpeg_quality": 80,
+            "preview_scale": 4,
+            "roi_x": 80,
+            "roi_y": 60,
+            "roi_w": 80,
+            "roi_h": 60,
+            "mesh_stride": 2,
+            "mesh_max_edge_mm": 50.0
+          },
+          "point": {
+            "u": 134,
+            "v": 54,
+            "distance_mm": 417.43,
+            "x_mm": 29.79,
+            "y_mm": -77.58,
+            "z_mm": 417.43,
+            "intrinsics": {
+              "fx": 190.92,
+              "fy": 191.25,
+              "cx": 120.0,
+              "cy": 90.0
+            },
+            "frame": {
+              "width": 240,
+              "height": 180
+            }
+          },
+          "image": {
+            "captured_at": "2026-12-01T08:44:51+00:00",
+            "width_px": 240,
+            "center_u": 133.63,
+            "center_v": 54.45,
+            "distance_mm": 417.43,
+            "fx": 190.92,
+            "fy": 191.25,
+            "frame": {
+              "width": 240,
+              "height": 180
+            }
+          }
+        },
+        {
+          "id": "28552405598e4989aaa82845401b1a5a",
+          "name": "位置 3",
+          "captured_at": "2026-12-01T08:44:54+00:00",
+          "params": {
+            "range_mm": 4000,
+            "confidence": 30,
+            "amplitude_threshold": 0.0,
+            "exposure": 800,
+            "hflip": false,
+            "vflip": false,
+            "min_range_mm": 200,
+            "max_range_mm": 999,
+            "gain": 0.0,
+            "gamma": 1.7,
+            "colormap": "rainbow",
+            "jpeg_quality": 80,
+            "preview_scale": 4,
+            "roi_x": 80,
+            "roi_y": 60,
+            "roi_w": 80,
+            "roi_h": 60,
+            "mesh_stride": 2,
+            "mesh_max_edge_mm": 50.0
+          },
+          "point": {
+            "u": 134,
+            "v": 54,
+            "distance_mm": 420.83,
+            "x_mm": 30.84,
+            "y_mm": -78.23,
+            "z_mm": 420.83,
+            "intrinsics": {
+              "fx": 190.92,
+              "fy": 191.25,
+              "cx": 120.0,
+              "cy": 90.0
+            },
+            "frame": {
+              "width": 240,
+              "height": 180
+            }
+          },
+          "image": {
+            "captured_at": "2026-12-01T08:44:54+00:00",
+            "width_px": 240,
+            "center_u": 133.99,
+            "center_v": 54.45,
+            "distance_mm": 420.83,
+            "fx": 190.92,
+            "fy": 191.25,
+            "frame": {
+              "width": 240,
+              "height": 180
+            }
+          }
+        },
+        {
+          "id": "6290b13a329d4c32b34d712a368982fb",
+          "name": "位置 4",
+          "captured_at": "2026-12-01T08:44:57+00:00",
+          "params": {
+            "range_mm": 4000,
+            "confidence": 30,
+            "amplitude_threshold": 0.0,
+            "exposure": 800,
+            "hflip": false,
+            "vflip": false,
+            "min_range_mm": 200,
+            "max_range_mm": 999,
+            "gain": 0.0,
+            "gamma": 1.7,
+            "colormap": "rainbow",
+            "jpeg_quality": 80,
+            "preview_scale": 4,
+            "roi_x": 80,
+            "roi_y": 60,
+            "roi_w": 80,
+            "roi_h": 60,
+            "mesh_stride": 2,
+            "mesh_max_edge_mm": 50.0
+          },
+          "point": {
+            "u": 134,
+            "v": 55,
+            "distance_mm": 420.83,
+            "x_mm": 31.01,
+            "y_mm": -78.05,
+            "z_mm": 420.83,
+            "intrinsics": {
+              "fx": 190.92,
+              "fy": 191.25,
+              "cx": 120.0,
+              "cy": 90.0
+            },
+            "frame": {
+              "width": 240,
+              "height": 180
+            }
+          },
+          "image": {
+            "captured_at": "2026-12-01T08:44:57+00:00",
+            "width_px": 240,
+            "center_u": 134.07,
+            "center_v": 54.53,
+            "distance_mm": 420.83,
+            "fx": 190.92,
+            "fy": 191.25,
+            "frame": {
+              "width": 240,
+              "height": 180
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

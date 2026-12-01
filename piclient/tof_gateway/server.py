@@ -16,10 +16,22 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import urlparse
 
 from camera import STREAMS, CameraWorker, FrameHub
+from gcode_correct import displacement_from_widths, limit_reason
 from mesh import build_mesh_binary
+from objects_store import (
+    NotFound,
+    ObjectStore,
+    diff_params,
+    displacement,
+    intrinsics_changed,
+    measure_central_object,
+    point_from_metrics,
+    sample_point,
+)
 from params import PRESETS, Params, apply_preset, apply_updates
 from servo_swing import ServoSwitch
 
@@ -47,6 +59,7 @@ class Gateway:
         self.hub = FrameHub()
         self.worker = CameraWorker(self.hub, self.params, self.params_lock, options)
         self.servo = ServoSwitch()
+        self.objects = ObjectStore(Path(__file__).resolve().parent / "data" / "objects.json")
         self._control_lock = threading.Lock()
         self._link_shutter_tof = True
         self._mesh_lock = threading.Lock()
@@ -164,6 +177,179 @@ class Gateway:
             self._mesh_cache = {"seq": raw["seq"], "key": key, "blob": blob}
         return blob
 
+    def capture_reference(self, u: int, v: int) -> dict:
+        raw = self.hub.snapshot_raw()
+        if raw is None:
+            raise RuntimeError("尚未收到深度幀，請先開啟遮片與 TOF")
+        with self.params_lock:
+            params = self.params.copy()
+        point = sample_point(
+            raw["depth"],
+            raw["confidence"],
+            raw["amplitude"],
+            params,
+            raw["intrinsics"],
+            int(u),
+            int(v),
+            software_flip=bool(raw["status"].get("software_flip")),
+        )
+        return {"point": point, "params": params.to_dict()}
+
+    def recognize(self, object_id: str, view_id: str) -> dict:
+        item, view = self.objects.get_view(object_id, view_id)
+        raw = self.hub.snapshot_raw()
+        if raw is None:
+            raise RuntimeError("尚未收到深度幀，請先開啟遮片與 TOF")
+        with self.params_lock:
+            params = self.params.copy()
+        baseline = view.get("point")
+        if not baseline:
+            raise ValueError("請先拍攝基準圖片")
+        try:
+            current = sample_point(
+                raw["depth"],
+                raw["confidence"],
+                raw["amplitude"],
+                params,
+                raw["intrinsics"],
+                int(baseline["u"]),
+                int(baseline["v"]),
+                software_flip=bool(raw["status"].get("software_flip")),
+            )
+            delta = displacement(baseline, current)
+        except ValueError as exc:
+            current = {
+                "valid": False,
+                "u": int(baseline["u"]),
+                "v": int(baseline["v"]),
+                "reason": str(exc),
+            }
+            delta = None
+        diffs = diff_params(view["params"], params.to_dict())
+        changed = False
+        if current.get("valid"):
+            changed = intrinsics_changed(baseline.get("intrinsics") or {}, current["intrinsics"])
+        return {
+            "object": {"id": item["id"], "name": item["name"]},
+            "view": {"id": view["id"], "name": view["name"], "captured_at": view["captured_at"]},
+            "baseline": baseline,
+            "current": current,
+            "displacement": delta,
+            "param_diffs": diffs,
+            "params_match": not diffs,
+            "intrinsics_changed": changed,
+        }
+
+    def _grab_frame(self) -> dict:
+        raw = self.hub.snapshot_raw()
+        if raw is not None:
+            return raw
+        try:
+            self.set_shutter(True)
+        except RuntimeError:
+            pass
+        deadline = time.time() + 3
+        while time.time() < deadline:
+            raw = self.hub.snapshot_raw()
+            if raw is not None:
+                return raw
+            time.sleep(0.05)
+        raise RuntimeError("尚未收到深度幀，請先開啟遮片與 TOF")
+
+    def _measure_live(self, raw: dict) -> tuple[dict, dict]:
+        with self.params_lock:
+            params = self.params.copy()
+        metrics = measure_central_object(
+            raw["depth"],
+            raw["confidence"],
+            raw["amplitude"],
+            params,
+            raw["intrinsics"],
+            software_flip=bool(raw["status"].get("software_flip")),
+        )
+        return metrics, params.to_dict()
+
+    def capture_baseline_view(self, object_id: str, name: str) -> dict:
+        raw = self._grab_frame()
+        metrics, params = self._measure_live(raw)
+        view = self.objects.add_view(
+            object_id,
+            name,
+            {"point": point_from_metrics(metrics), "params": params},
+        )
+        try:
+            return self.objects.save_baseline_frame(
+                object_id,
+                view["id"],
+                raw["depth"],
+                raw["confidence"],
+                raw["amplitude"],
+                metrics,
+                params,
+            )
+        except Exception:
+            self.objects.delete_view(object_id, view["id"])
+            raise
+
+    def capture_baseline(self, object_id: str, view_id: str) -> dict:
+        raw = self._grab_frame()
+        metrics, params = self._measure_live(raw)
+        return self.objects.save_baseline_frame(
+            object_id,
+            view_id,
+            raw["depth"],
+            raw["confidence"],
+            raw["amplitude"],
+            metrics,
+            params,
+        )
+
+    def correct_view(self, object_id: str, view_id: str) -> dict:
+        item, view = self.objects.get_view(object_id, view_id)
+        if not view.get("image"):
+            raise ValueError("請先拍攝基準圖片")
+        program = item.get("program") or {}
+        if not program.get("imported"):
+            raise ValueError("請先匯入 G-code")
+        if not program.get("paired"):
+            raise ValueError(program.get("message") or "切割位置與視角數量不一致")
+        segment = next((entry for entry in program.get("segments") or [] if entry.get("view_id") == view_id), None)
+        if segment is None:
+            raise ValueError("這個視角沒有對應的切割位置")
+        if not segment.get("move_count"):
+            raise ValueError("這一段沒有直線移動")
+        stored = self.objects.load_baseline_frame(view_id)
+        if stored is None:
+            raise ValueError("基準圖片遺失，請重新拍攝")
+        baseline_params = Params()
+        apply_updates(baseline_params, view.get("params") or {})
+        baseline = measure_central_object(
+            stored["depth"],
+            stored["confidence"],
+            stored["amplitude"],
+            baseline_params,
+            stored["intrinsics"],
+            software_flip=False,
+        )
+        raw = self._grab_frame()
+        current, _params = self._measure_live(raw)
+        delta = displacement_from_widths(baseline, current)
+        limit = float(item.get("max_correction_mm") or 5)
+        reason = limit_reason(delta, limit)
+        applied = reason is None
+        if applied:
+            item = self.objects.set_correction(object_id, int(segment["index"]), delta)
+        return {
+            "applied": applied,
+            "reason": reason,
+            "displacement": delta,
+            "max_correction_mm": limit,
+            "object": {"id": item["id"], "name": item["name"]},
+            "view": {"id": view["id"], "name": view["name"]},
+            "segment": segment["index"],
+            "program": item.get("program") if applied else program,
+        }
+
 
 def make_handler(gateway: Gateway):
     class Handler(BaseHTTPRequestHandler):
@@ -190,6 +376,8 @@ def make_handler(gateway: Gateway):
                 self._mesh()
             elif path == "/api/v1/intrinsics":
                 self._intrinsics()
+            elif path == "/api/v1/objects" or path.startswith("/api/v1/objects/"):
+                self._objects("GET")
             elif path.startswith("/stream/"):
                 self._mjpeg(path.removeprefix("/stream/"))
             elif path.startswith("/snapshot/") and path.endswith(".jpg"):
@@ -201,12 +389,29 @@ def make_handler(gateway: Gateway):
             self._update_params()
 
         def do_PATCH(self) -> None:
-            self._update_params()
+            path = urlparse(self.path).path
+            if path == "/api/v1/params":
+                self._update_params()
+                return
+            if path.startswith("/api/v1/objects/"):
+                self._objects("PATCH")
+                return
+            self._json(404, {"error": "找不到路徑"})
+
+        def do_DELETE(self) -> None:
+            path = urlparse(self.path).path
+            if path.startswith("/api/v1/objects/"):
+                self._objects("DELETE")
+                return
+            self._json(404, {"error": "找不到路徑"})
 
         def do_POST(self) -> None:
             path = urlparse(self.path).path
             if path == "/api/v1/servo":
                 self._set_servo()
+                return
+            if path == "/api/v1/objects" or path.startswith("/api/v1/objects/") or path == "/api/v1/recognize":
+                self._objects("POST")
                 return
             prefix = "/api/v1/presets/"
             if path.startswith(prefix):
@@ -269,6 +474,104 @@ def make_handler(gateway: Gateway):
                 self._json(503, {"error": str(exc), **gateway.shutter_status()})
                 return
             self._json(200, payload)
+
+        def _objects(self, method: str) -> None:
+            path = urlparse(self.path).path
+            parts = [part for part in path.removeprefix("/api/v1/").split("/") if part]
+            try:
+                if method == "GET" and parts == ["objects"]:
+                    self._json(200, {"objects": gateway.objects.list_objects()})
+                    return
+                if method == "POST" and parts == ["objects"]:
+                    body = _read_json(self, max_length=1_000_000)
+                    item = gateway.objects.create_object(body.get("name"), body.get("source"))
+                    self._json(200, {"object": item})
+                    return
+                if method == "POST" and parts == ["recognize"]:
+                    body = _read_json(self)
+                    payload = gateway.recognize(str(body.get("object_id") or ""), str(body.get("view_id") or ""))
+                    self._json(200, payload)
+                    return
+                if len(parts) == 2 and parts[0] == "objects":
+                    object_id = parts[1]
+                    if method == "PATCH":
+                        body = _read_json(self)
+                        item = None
+                        if "max_correction_mm" in body:
+                            item = gateway.objects.set_max_correction_mm(object_id, body.get("max_correction_mm"))
+                        if "name" in body:
+                            item = gateway.objects.rename_object(object_id, body.get("name"))
+                        if item is None:
+                            raise ValueError("沒有要修改的內容")
+                        self._json(200, {"object": item})
+                        return
+                    if method == "DELETE":
+                        gateway.objects.delete_object(object_id)
+                        self._json(200, {"ok": True})
+                        return
+                if len(parts) == 3 and parts[0] == "objects" and parts[2] == "gcode":
+                    object_id = parts[1]
+                    if method == "GET":
+                        self._json(200, _object_program(gateway, object_id))
+                        return
+                    if method == "POST":
+                        body = _read_json(self, max_length=1_000_000)
+                        item = gateway.objects.set_gcode(object_id, body.get("source"))
+                        self._json(200, {"object": item})
+                        return
+                if len(parts) == 4 and parts[0] == "objects" and parts[2] == "gcode" and parts[3] == "export" and method == "GET":
+                    filename, text = gateway.objects.export_gcode(parts[1])
+                    self._bytes(
+                        200,
+                        "text/plain; charset=utf-8",
+                        text.encode("utf-8"),
+                        extra={"Content-Disposition": f'attachment; filename="{filename}"'},
+                    )
+                    return
+                if len(parts) == 3 and parts[0] == "objects" and parts[2] == "views" and method == "POST":
+                    body = _read_json(self)
+                    if "u" in body or "v" in body:
+                        capture = gateway.capture_reference(_pixel(body, "u"), _pixel(body, "v"))
+                        view = gateway.objects.add_view(parts[1], body.get("name"), capture)
+                    else:
+                        view = gateway.capture_baseline_view(parts[1], body.get("name"))
+                    self._json(200, {"view": view})
+                    return
+                if len(parts) == 5 and parts[0] == "objects" and parts[2] == "views" and method == "POST":
+                    object_id, view_id, action = parts[1], parts[3], parts[4]
+                    if action == "baseline":
+                        view = gateway.capture_baseline(object_id, view_id)
+                        self._json(200, {"view": view})
+                        return
+                    if action == "correct":
+                        payload = gateway.correct_view(object_id, view_id)
+                        self._json(200, payload)
+                        return
+                if len(parts) == 4 and parts[0] == "objects" and parts[2] == "views":
+                    object_id, view_id = parts[1], parts[3]
+                    if method == "DELETE":
+                        gateway.objects.delete_view(object_id, view_id)
+                        self._json(200, {"ok": True})
+                        return
+                    if method == "PATCH":
+                        body = _read_json(self)
+                        name = body.get("name") if "name" in body else None
+                        capture = None
+                        if "u" in body or "v" in body:
+                            capture = gateway.capture_reference(_pixel(body, "u"), _pixel(body, "v"))
+                        view = gateway.objects.update_view(object_id, view_id, name=name, capture=capture)
+                        self._json(200, {"view": view})
+                        return
+            except NotFound as exc:
+                self._json(404, {"error": str(exc)})
+                return
+            except RuntimeError as exc:
+                self._json(503, {"error": str(exc)})
+                return
+            except (ValueError, TypeError, KeyError) as exc:
+                self._json(400, {"error": str(exc) or "內容不正確"})
+                return
+            self._json(404, {"error": "找不到路徑"})
 
         def _health(self) -> None:
             status = gateway.shutter_status()
@@ -369,16 +672,32 @@ def make_handler(gateway: Gateway):
         def do_OPTIONS(self) -> None:
             self.send_response(204)
             self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Methods", "GET, PUT, PATCH, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Methods", "GET, PUT, PATCH, POST, DELETE, OPTIONS")
             self.send_header("Access-Control-Allow-Headers", "Content-Type")
             self.end_headers()
 
     return Handler
 
 
-def _read_json(handler: BaseHTTPRequestHandler) -> dict:
+def _pixel(body: dict, key: str) -> int:
+    if key not in body or isinstance(body[key], bool) or not isinstance(body[key], (int, float)):
+        raise ValueError("需要畫面座標 u 與 v")
+    value = int(body[key])
+    if value < 0:
+        raise ValueError("座標不可為負")
+    return value
+
+
+def _object_program(gateway: Gateway, object_id: str) -> dict:
+    for item in gateway.objects.list_objects():
+        if item["id"] == object_id:
+            return {"object": item}
+    raise NotFound("找不到物件")
+
+
+def _read_json(handler: BaseHTTPRequestHandler, max_length: int = 65536) -> dict:
     length = int(handler.headers.get("Content-Length", "0"))
-    if length <= 0 or length > 65536:
+    if length <= 0 or length > max_length:
         raise ValueError("JSON 內容長度不正確")
     raw = handler.rfile.read(length)
     try:
@@ -440,7 +759,8 @@ def _page() -> str:
   label.bar { display: grid; grid-template-columns: 148px 1fr 96px; gap: 8px; align-items: center; background: #1c2128; border: 1px solid #30363d; padding: 8px 10px; }
   label.bar span b { color: #e7e1d8; font-weight: 600; }
   input[type=range] { width: 100%; accent-color: #d4a017; }
-  input, select, button { font: inherit; padding: 6px 8px; background: #0d1117; color: #e7e1d8; border: 1px solid #30363d; }
+  input, select, button, textarea { font: inherit; padding: 6px 8px; background: #0d1117; color: #e7e1d8; border: 1px solid #30363d; }
+  textarea { width: 100%; min-height: 96px; resize: vertical; box-sizing: border-box; }
   button { cursor: pointer; }
   button.on { background: #d4a017; color: #121417; border-color: #d4a017; }
   .servo { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
@@ -459,8 +779,27 @@ def _page() -> str:
   .mesh-hud .x { color: #ff6b6b; }
   .mesh-hud .y { color: #6bff95; }
   .mesh-hud .z { color: #6ba8ff; }
+  nav.tabs { display: flex; gap: 8px; padding: 0 20px 4px; }
+  .page[hidden] { display: none !important; }
+  .split { display: grid; grid-template-columns: 260px minmax(0, 1fr); gap: 12px; }
+  .card { background: #1c2128; border: 1px solid #30363d; padding: 12px; display: flex; flex-direction: column; gap: 10px; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .row input[type=text] { flex: 1; min-width: 120px; }
+  .list { display: flex; flex-direction: column; gap: 6px; }
+  .list button { text-align: left; }
+  .shot { position: relative; background: #000; }
+  .shot img { width: 100%; height: auto; display: block; cursor: crosshair; }
+  .mark {
+    position: absolute; width: 16px; height: 16px; margin: -8px 0 0 -8px;
+    border: 2px solid #d4a017; border-radius: 50%; pointer-events: none;
+  }
+  .mark::before, .mark::after { content: ""; position: absolute; background: #d4a017; }
+  .mark::before { left: 7px; top: -6px; width: 2px; height: 28px; }
+  .mark::after { top: 7px; left: -6px; height: 2px; width: 28px; }
+  .meta { margin: 0; font: 13px/1.55 ui-monospace, "Cascadia Mono", monospace; white-space: pre-wrap; }
+  .warn { color: #e0b15a; }
   @media (max-width: 900px) {
-    .grid, .bars, .settings { grid-template-columns: 1fr; }
+    .grid, .bars, .settings, .split { grid-template-columns: 1fr; }
     .wide { grid-column: auto; flex-wrap: wrap; }
     label.bar { grid-template-columns: 1fr; }
   }
@@ -471,12 +810,18 @@ def _page() -> str:
   <h1>Arducam TOF 工業串流</h1>
   <p id="status">連線中</p>
 </header>
+<nav class="tabs">
+  <button type="button" data-page="preview" class="on">預覽</button>
+  <button type="button" data-page="objects">物件</button>
+  <button type="button" data-page="recognize">辨識</button>
+</nav>
 <div id="mesh-park">
   <div class="mesh-wrap" id="mesh-root">
     <canvas id="mesh-view"></canvas>
     <div class="mesh-hud" id="mesh-hud">鏡頭與座標載入中…</div>
   </div>
 </div>
+<div id="page-preview" class="page">
 <main class="grid" id="view-grid">
   <figure class="panel" data-panel="0">
     <div class="panel-toolbar">
@@ -537,6 +882,77 @@ def _page() -> str:
     </div>
   </form>
 </section>
+</div>
+<div id="page-objects" class="page" hidden>
+  <section class="split">
+    <div class="card">
+      <h2>物件</h2>
+      <div class="row">
+        <input id="object-name" type="text" maxlength="40" placeholder="新物件名稱">
+        <button type="button" id="object-add">新增</button>
+      </div>
+      <textarea id="object-gcode" placeholder="貼上 G-code。每次噴頭開關會自動變成一個位置。"></textarea>
+      <input id="object-gcode-file" type="file" accept=".nc,.gcode,.txt,.NC">
+      <div class="list" id="object-list"></div>
+    </div>
+    <div class="card">
+      <h2 id="object-title">選擇一個物件</h2>
+      <div class="row">
+        <input id="object-rename" type="text" maxlength="40" placeholder="物件名稱" disabled>
+        <button type="button" id="object-save" disabled>儲存名稱</button>
+        <button type="button" id="object-delete" disabled>刪除物件</button>
+      </div>
+      <p id="object-note">新增物件時貼上或匯入 G-code，會依噴頭開關自動建立位置。每個位置再拍攝基準圖片。</p>
+      <div class="shot">
+        <img id="object-depth" alt="深度畫面">
+        <div class="mark" id="object-mark" hidden></div>
+      </div>
+      <div class="row">
+        <input id="view-name" type="text" maxlength="40" placeholder="位置名稱" disabled>
+        <button type="button" id="view-rerecord" disabled>拍攝基準圖片</button>
+        <button type="button" id="view-correct" disabled>進行校正辨識</button>
+        <button type="button" id="view-rename" disabled>儲存視角名稱</button>
+        <button type="button" id="view-delete" disabled>刪除視角</button>
+      </div>
+      <div class="list" id="view-list"></div>
+      <p class="meta" id="view-meta">尚未記錄視角</p>
+      <div class="row">
+        <label>校正上限 mm<input id="correction-limit" type="number" min="0.1" max="100" step="0.1" value="5" disabled></label>
+        <button type="button" id="correction-limit-save" disabled>儲存上限</button>
+        <input id="gcode-file" type="file" accept=".nc,.gcode,.txt,.NC" disabled>
+        <button type="button" id="gcode-export" disabled>匯出 G-code</button>
+      </div>
+      <p class="meta" id="gcode-meta">尚未匯入 G-code</p>
+    </div>
+  </section>
+</div>
+<div id="page-recognize" class="page" hidden>
+  <section class="split">
+    <div class="card">
+      <h2>辨識基準</h2>
+      <label>物件<select id="rec-object"><option value="">選擇物件</option></select></label>
+      <label>視角<select id="rec-view" disabled><option value="">選擇視角</option></select></label>
+      <div class="row">
+        <label>校正上限 mm<input id="rec-limit" type="number" min="0.1" max="100" step="0.1" value="5" disabled></label>
+        <button type="button" id="rec-limit-save" disabled>儲存上限</button>
+      </div>
+      <div class="row">
+        <button type="button" id="rec-baseline" disabled>拍攝基準圖片</button>
+        <button type="button" id="rec-correct" disabled>進行校正辨識</button>
+      </div>
+      <p id="rec-note">機械手停在該段要開噴頭的位置後，先拍攝基準圖片。之後按校正辨識，用新畫面和基準比較。偏移任一軸超過校正上限時不改程式。</p>
+    </div>
+    <div class="card">
+      <h2>位移</h2>
+      <div class="shot">
+        <img id="rec-depth" alt="辨識深度畫面">
+        <div class="mark" id="rec-mark" hidden></div>
+      </div>
+      <p class="meta" id="rec-meta">尚未選擇基準點</p>
+      <p class="meta" id="rec-diff"></p>
+    </div>
+  </section>
+</div>
 <script type="importmap">
 {
   "imports": {
@@ -783,6 +1199,8 @@ async function tick() {
   const response = await fetch("/api/v1/measure");
   const payload = await response.json();
   const camera = payload.camera || {};
+  if (camera.width) sensor.width = camera.width;
+  if (camera.height) sensor.height = camera.height;
   const power = camera.power || camera.source || "-";
   document.querySelector("#status").textContent =
     `TOF ${power}　${camera.width || "-"}x${camera.height || "-"}　${camera.fps || 0} fps`;
@@ -1013,6 +1431,461 @@ setInterval(tick, 1000);
 pollMesh();
 setInterval(pollMesh, 120);
 animate();
+
+const sensor = {width: 0, height: 0};
+const OBJECT_HINT = "新增物件時貼上或匯入 G-code，噴頭每開閉一次就自動產生一個位置。";
+let catalog = [];
+let objectId = null;
+let viewId = null;
+let picked = null;
+
+function showPage(name) {
+  for (const id of ["preview", "objects", "recognize"]) {
+    document.querySelector("#page-" + id).hidden = id !== name;
+    document.querySelector(`[data-page=${id}]`).classList.toggle("on", id === name);
+  }
+  localStorage.setItem("tof-page", name);
+  if (name === "objects") {
+    const image = document.querySelector("#object-depth");
+    if (!image.getAttribute("src")) image.src = "/stream/depth";
+    loadObjects();
+  }
+  if (name === "recognize") {
+    const image = document.querySelector("#rec-depth");
+    if (!image.getAttribute("src")) image.src = "/stream/depth";
+    loadObjects();
+  }
+}
+document.querySelectorAll("[data-page]").forEach((button) => {
+  button.addEventListener("click", () => showPage(button.dataset.page));
+});
+
+async function api(path, options) {
+  const response = await fetch(path, options);
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(payload.error || "請求失敗");
+  return payload;
+}
+function objectNote(text, warn = false) {
+  const note = document.querySelector("#object-note");
+  note.textContent = text;
+  note.className = warn ? "warn" : "";
+}
+function currentObject() {
+  return catalog.find((item) => item.id === objectId) || null;
+}
+function currentView() {
+  const item = currentObject();
+  return item ? item.views.find((view) => view.id === viewId) || null : null;
+}
+function placeMark(mark, point, frame) {
+  const width = frame && frame.width;
+  const height = frame && frame.height;
+  if (!point || !width || !height) {
+    mark.hidden = true;
+    return;
+  }
+  mark.hidden = false;
+  mark.style.left = `${(point.u + 0.5) / width * 100}%`;
+  mark.style.top = `${(point.v + 0.5) / height * 100}%`;
+}
+function fmt(value) {
+  return Number(value).toFixed(2);
+}
+function signed(value) {
+  const number = Number(value);
+  return `${number > 0 ? "+" : ""}${number.toFixed(2)}`;
+}
+async function loadObjects() {
+  try {
+    catalog = (await api("/api/v1/objects")).objects || [];
+    if (objectId && !currentObject()) {
+      objectId = null;
+      viewId = null;
+    }
+    if (viewId && !currentView()) viewId = null;
+    paintObjects();
+    fillRecognizeSelects();
+  } catch (error) {
+    objectNote(error.message, true);
+  }
+}
+function paintObjects() {
+  const list = document.querySelector("#object-list");
+  list.replaceChildren();
+  if (!catalog.length) {
+    const empty = document.createElement("p");
+    empty.textContent = "尚未建立物件";
+    list.append(empty);
+  }
+  for (const item of catalog) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = `${item.name}（${item.views.length} 個位置）`;
+    if (item.id === objectId) button.className = "on";
+    button.addEventListener("click", () => {
+      objectId = item.id;
+      viewId = null;
+      picked = null;
+      document.querySelector("#view-name").value = "";
+      paintObjects();
+    });
+    list.append(button);
+  }
+  const item = currentObject();
+  const rename = document.querySelector("#object-rename");
+  const hasObject = !!item;
+  rename.disabled = !hasObject;
+  document.querySelector("#object-save").disabled = !hasObject;
+  document.querySelector("#object-delete").disabled = !hasObject;
+  document.querySelector("#view-name").disabled = !hasObject;
+  rename.value = item ? item.name : "";
+  document.querySelector("#object-title").textContent = item ? item.name : "選擇一個物件";
+  const limit = document.querySelector("#correction-limit");
+  limit.disabled = !hasObject;
+  limit.value = item ? Number(item.max_correction_mm ?? 5).toFixed(1) : "5";
+  document.querySelector("#correction-limit-save").disabled = !hasObject;
+  document.querySelector("#gcode-file").disabled = !hasObject;
+  document.querySelector("#gcode-export").disabled = !item || !item.program || !item.program.imported;
+  paintViews(item);
+  paintProgram(item);
+}
+function paintViews(item) {
+  const list = document.querySelector("#view-list");
+  list.replaceChildren();
+  const view = currentView();
+  document.querySelector("#view-rerecord").disabled = !view;
+  document.querySelector("#view-correct").disabled = !view;
+  document.querySelector("#view-rename").disabled = !view;
+  document.querySelector("#view-delete").disabled = !view;
+  if (!item || !item.views.length) {
+    const empty = document.createElement("p");
+    empty.textContent = item ? "這個物件還沒有位置" : "";
+    list.append(empty);
+  } else {
+    for (const entry of item.views) {
+      const button = document.createElement("button");
+      button.type = "button";
+      const point = entry.point;
+      const mark = entry.image ? `基準圖 Z ${fmt(entry.image.distance_mm)}` : "尚未拍攝基準圖";
+      button.textContent = point ? `${entry.name}　${mark}　點 Z ${fmt(point.distance_mm)} mm` : `${entry.name}　${mark}`;
+      if (entry.id === viewId) button.className = "on";
+      button.addEventListener("click", () => {
+        viewId = entry.id;
+        picked = null;
+        document.querySelector("#view-name").value = entry.name;
+        paintObjects();
+      });
+      list.append(button);
+    }
+  }
+  const shown = picked || (view && view.point);
+  const frame = picked ? sensor : ((view && view.point.frame) || sensor);
+  placeMark(document.querySelector("#object-mark"), shown, frame);
+  const meta = document.querySelector("#view-meta");
+  if (!view) {
+    meta.textContent = picked ? `已選像素 ${picked.u}, ${picked.v}，尚未記錄` : "尚未記錄視角";
+    return;
+  }
+  const point = view.point;
+  const image = view.image;
+  if (!point) {
+    meta.textContent = image
+      ? `${view.name}　已有基準圖　寬 ${image.width_px} px　距離 ${fmt(image.distance_mm)} mm`
+      : `${view.name}　尚未拍攝基準圖片`;
+    return;
+  }
+  const params = view.params || {};
+  meta.textContent = [
+    image ? `${view.name}　已有基準圖　寬 ${image.width_px} px　距離 ${fmt(image.distance_mm)} mm` : `${view.name}　尚未拍攝基準圖片`,
+    `中央點 像素 ${point.u}, ${point.v}`,
+    `距離 Z ${fmt(point.distance_mm)} mm`,
+    `左右 X ${fmt(point.x_mm)} mm　高度 Y ${fmt(point.y_mm)} mm`,
+    `量程 ${params.range_mm}　曝光 ${params.exposure}　置信度 ${params.confidence}`,
+    `距離範圍 ${params.min_range_mm}–${params.max_range_mm} mm`,
+    `翻轉 水平 ${params.hflip ? "開" : "關"}　垂直 ${params.vflip ? "開" : "關"}`
+  ].join("\\n");
+}
+function paintProgram(item) {
+  const meta = document.querySelector("#gcode-meta");
+  if (!item || !item.program || !item.program.imported) {
+    meta.className = "meta";
+    meta.textContent = "尚未匯入 G-code";
+    return;
+  }
+  const program = item.program;
+  const lines = [program.message];
+  for (const segment of program.segments || []) {
+    const view = (item.views || []).find((entry) => entry.id === segment.view_id);
+    const name = view ? view.name : "未配對";
+    const shift = segment.corrected
+      ? `已校正 ΔX ${signed(segment.dx_mm)} ΔY ${signed(segment.dy_mm)} ΔZ ${signed(segment.dz_mm)} mm`
+      : "尚未校正";
+    lines.push(`第 ${segment.index + 1} 段　${name}　直線 ${segment.move_count}　${shift}`);
+  }
+  meta.className = program.paired ? "meta" : "meta warn";
+  meta.textContent = lines.join("\\n");
+}
+function fillRecognizeSelects() {
+  const objectSel = document.querySelector("#rec-object");
+  const previous = objectSel.value;
+  objectSel.replaceChildren(new Option("選擇物件", ""));
+  for (const item of catalog) objectSel.add(new Option(item.name, item.id));
+  if ([...objectSel.options].some((option) => option.value === previous)) objectSel.value = previous;
+  fillRecognizeViews();
+}
+function fillRecognizeViews() {
+  const objectSel = document.querySelector("#rec-object");
+  const viewSel = document.querySelector("#rec-view");
+  const previous = viewSel.value;
+  const item = catalog.find((entry) => entry.id === objectSel.value);
+  viewSel.replaceChildren(new Option("選擇視角", ""));
+  viewSel.disabled = !item || !item.views.length;
+  const limit = document.querySelector("#rec-limit");
+  if (!item) {
+    limit.disabled = true;
+    document.querySelector("#rec-limit-save").disabled = true;
+    document.querySelector("#rec-baseline").disabled = true;
+    document.querySelector("#rec-correct").disabled = true;
+    return;
+  }
+  for (const view of item.views) viewSel.add(new Option(view.name, view.id));
+  if (item.views.some((view) => view.id === previous)) viewSel.value = previous;
+  limit.disabled = false;
+  limit.value = Number(item.max_correction_mm ?? 5).toFixed(1);
+  document.querySelector("#rec-limit-save").disabled = false;
+  const ready = !!viewSel.value;
+  document.querySelector("#rec-baseline").disabled = !ready;
+  document.querySelector("#rec-correct").disabled = !ready;
+}
+document.querySelector("#object-depth").addEventListener("click", (event) => {
+  if (!currentObject()) {
+    objectNote("請先選擇或新增物件", true);
+    return;
+  }
+  const rect = event.currentTarget.getBoundingClientRect();
+  if (!sensor.width || !sensor.height) {
+    objectNote("尚未收到畫面，請先開啟遮片與 TOF", true);
+    return;
+  }
+  const u = Math.floor((event.clientX - rect.left) / rect.width * sensor.width);
+  const v = Math.floor((event.clientY - rect.top) / rect.height * sensor.height);
+  picked = {
+    u: Math.min(sensor.width - 1, Math.max(0, u)),
+    v: Math.min(sensor.height - 1, Math.max(0, v))
+  };
+  objectNote(OBJECT_HINT);
+  paintViews(currentObject());
+});
+document.querySelector("#object-gcode-file").addEventListener("change", async (event) => {
+  const file = event.target.files && event.target.files[0];
+  if (!file) return;
+  document.querySelector("#object-gcode").value = await file.text();
+  objectNote(`已讀取 ${file.name}`);
+});
+document.querySelector("#object-add").addEventListener("click", async () => {
+  const source = document.querySelector("#object-gcode").value;
+  if (!source.trim()) {
+    objectNote("請貼上或匯入 G-code", true);
+    return;
+  }
+  try {
+    const created = await api("/api/v1/objects", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({name: document.querySelector("#object-name").value, source})
+    });
+    objectId = created.object.id;
+    viewId = created.object.views[0] ? created.object.views[0].id : null;
+    picked = null;
+    document.querySelector("#object-name").value = "";
+    document.querySelector("#object-gcode").value = "";
+    document.querySelector("#object-gcode-file").value = "";
+    objectNote(`已建立 ${created.object.views.length} 個位置`);
+    await loadObjects();
+  } catch (error) {
+    objectNote(error.message, true);
+  }
+});
+document.querySelector("#object-save").addEventListener("click", async () => {
+  if (!objectId) return;
+  try {
+    await api("/api/v1/objects/" + objectId, {
+      method: "PATCH",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({name: document.querySelector("#object-rename").value})
+    });
+    objectNote("已儲存名稱");
+    await loadObjects();
+  } catch (error) {
+    objectNote(error.message, true);
+  }
+});
+document.querySelector("#object-delete").addEventListener("click", async () => {
+  const item = currentObject();
+  if (!item || !confirm(`刪除物件「${item.name}」與它的全部視角？`)) return;
+  try {
+    await api("/api/v1/objects/" + item.id, {method: "DELETE"});
+    objectId = null;
+    viewId = null;
+    picked = null;
+    objectNote(OBJECT_HINT);
+    await loadObjects();
+  } catch (error) {
+    objectNote(error.message, true);
+  }
+});
+document.querySelector("#view-rerecord").addEventListener("click", () => captureBaseline(objectId, viewId, objectNote));
+document.querySelector("#view-correct").addEventListener("click", () => runCorrection(objectId, viewId, objectNote));
+document.querySelector("#correction-limit-save").addEventListener("click", () => saveLimit(objectId, "#correction-limit", objectNote));
+document.querySelector("#gcode-file").addEventListener("change", async (event) => {
+  const file = event.target.files && event.target.files[0];
+  event.target.value = "";
+  if (!file || !objectId) return;
+  try {
+    const source = await file.text();
+    await api(`/api/v1/objects/${objectId}/gcode`, {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({source})
+    });
+    objectNote("已匯入 G-code");
+    await loadObjects();
+  } catch (error) {
+    objectNote(error.message, true);
+  }
+});
+document.querySelector("#gcode-export").addEventListener("click", () => exportGcode(objectId, objectNote));
+document.querySelector("#view-rename").addEventListener("click", async () => {
+  if (!objectId || !viewId) return;
+  try {
+    await api(`/api/v1/objects/${objectId}/views/${viewId}`, {
+      method: "PATCH",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({name: document.querySelector("#view-name").value})
+    });
+    objectNote("已儲存視角名稱");
+    await loadObjects();
+  } catch (error) {
+    objectNote(error.message, true);
+  }
+});
+document.querySelector("#view-delete").addEventListener("click", async () => {
+  const view = currentView();
+  if (!view || !confirm(`刪除視角「${view.name}」？`)) return;
+  try {
+    await api(`/api/v1/objects/${objectId}/views/${view.id}`, {method: "DELETE"});
+    viewId = null;
+    objectNote(OBJECT_HINT);
+    await loadObjects();
+  } catch (error) {
+    objectNote(error.message, true);
+  }
+});
+document.querySelector("#rec-object").addEventListener("change", () => {
+  document.querySelector("#rec-view").value = "";
+  fillRecognizeViews();
+  document.querySelector("#rec-mark").hidden = true;
+  document.querySelector("#rec-meta").textContent = "選擇視角後，拍攝基準或進行校正";
+  document.querySelector("#rec-diff").textContent = "";
+});
+document.querySelector("#rec-view").addEventListener("change", () => {
+  fillRecognizeViews();
+  document.querySelector("#rec-meta").textContent = "選擇視角後，拍攝基準或進行校正";
+  document.querySelector("#rec-diff").textContent = "";
+});
+document.querySelector("#rec-baseline").addEventListener("click", () => {
+  const selected = document.querySelector("#rec-object").value;
+  const view = document.querySelector("#rec-view").value;
+  captureBaseline(selected, view, (text, warn = false) => {
+    document.querySelector("#rec-meta").textContent = text;
+    document.querySelector("#rec-meta").className = warn ? "meta warn" : "meta";
+  });
+});
+document.querySelector("#rec-correct").addEventListener("click", () => {
+  const selected = document.querySelector("#rec-object").value;
+  const view = document.querySelector("#rec-view").value;
+  runCorrection(selected, view, (text, warn = false) => {
+    document.querySelector("#rec-meta").textContent = text;
+    document.querySelector("#rec-meta").className = warn ? "meta warn" : "meta";
+  });
+});
+document.querySelector("#rec-limit-save").addEventListener("click", () => {
+  saveLimit(document.querySelector("#rec-object").value, "#rec-limit", (text, warn = false) => {
+    document.querySelector("#rec-diff").textContent = text;
+    document.querySelector("#rec-diff").className = warn ? "meta warn" : "meta";
+  });
+});
+async function saveLimit(selectedId, inputSelector, note) {
+  if (!selectedId) return;
+  try {
+    await api("/api/v1/objects/" + selectedId, {
+      method: "PATCH",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({max_correction_mm: Number(document.querySelector(inputSelector).value)})
+    });
+    note("已儲存校正上限");
+    await loadObjects();
+  } catch (error) {
+    note(error.message, true);
+  }
+}
+async function captureBaseline(selectedId, selectedView, note) {
+  if (!selectedId || !selectedView) {
+    note("請先選擇視角", true);
+    return;
+  }
+  try {
+    await api(`/api/v1/objects/${selectedId}/views/${selectedView}/baseline`, {method: "POST"});
+    note("已拍攝基準圖片");
+    await loadObjects();
+  } catch (error) {
+    note(error.message, true);
+  }
+}
+async function runCorrection(selectedId, selectedView, note) {
+  if (!selectedId || !selectedView) {
+    note("請先選擇視角", true);
+    return;
+  }
+  try {
+    const payload = await api(`/api/v1/objects/${selectedId}/views/${selectedView}/correct`, {method: "POST"});
+    const delta = payload.displacement || {};
+    const lines = [
+      `ΔX ${signed(delta.dx_mm)}  ΔY ${signed(delta.dy_mm)}  ΔZ ${signed(delta.dz_mm)} mm`,
+      `上限 ${fmt(payload.max_correction_mm)} mm`
+    ];
+    if (payload.applied) lines.push("已寫入這一段的 X Y Z");
+    else lines.push(payload.reason || "未寫入座標");
+    note(lines.join("\\n"), !payload.applied);
+    await loadObjects();
+  } catch (error) {
+    note(error.message, true);
+  }
+}
+async function exportGcode(selectedId, note) {
+  if (!selectedId) return;
+  try {
+    const response = await fetch(`/api/v1/objects/${selectedId}/gcode/export`);
+    if (!response.ok) {
+      const payload = await response.json().catch(() => ({}));
+      throw new Error(payload.error || "匯出失敗");
+    }
+    const blob = await response.blob();
+    const name = (response.headers.get("Content-Disposition") || "").match(/filename=\"([^\"]+)\"/);
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(blob);
+    link.download = name ? name[1] : "corrected.nc";
+    link.click();
+    URL.revokeObjectURL(link.href);
+    note("已匯出 G-code");
+  } catch (error) {
+    note(error.message, true);
+  }
+}
+
+const savedPage = localStorage.getItem("tof-page");
+if (savedPage === "objects" || savedPage === "recognize") showPage(savedPage);
 </script>
 </body>
 </html>
