@@ -47,6 +47,8 @@ class Params:
     vflip: bool = False
     min_range_mm: int = 0
     max_range_mm: int = 4000
+    object_near_mm: int = 0
+    object_far_mm: int = 4000
     gain: float = 0.0
     gamma: float = 1.7
     colormap: str = "rainbow"
@@ -122,6 +124,15 @@ def _validate(values: dict) -> None:
         raise ValueError("min_range_mm 不可大於 max_range_mm")
     values["min_range_mm"] = min_range
     values["max_range_mm"] = max_range
+
+    object_near = int(values["object_near_mm"])
+    object_far = int(values["object_far_mm"])
+    if not 0 <= object_near <= 6000 or not 0 <= object_far <= 6000:
+        raise ValueError("判斷距離必須介於 0 到 6000 mm")
+    if object_near > object_far:
+        raise ValueError("判斷近距不可大於判斷遠距")
+    values["object_near_mm"] = object_near
+    values["object_far_mm"] = object_far
 
     gain = float(values["gain"])
     if gain < 0:

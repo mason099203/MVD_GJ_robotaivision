@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import math
+
 import cv2
 import numpy as np
 
+from objects_store import object_features
 from params import Params
 
 
@@ -43,6 +46,11 @@ def render_views(
     confidence: np.ndarray,
     amplitude: np.ndarray,
     params: Params,
+    *,
+    show_object: bool = False,
+    marks: list[dict] | None = None,
+    cut_angle: float | None = None,
+    selection: dict | None = None,
 ) -> tuple[dict[str, np.ndarray], dict]:
     height, width = depth.shape[:2]
     roi = _clamp_roi(params, width, height)
@@ -51,9 +59,14 @@ def render_views(
     depth_view = _depth_view(depth, confidence, amplitude, params)
     depth_view = _upscale(depth_view, params.preview_scale)
     _draw_roi(depth_view, roi, params.preview_scale, measure["mean_mm"])
+    features = object_features(depth, confidence, amplitude, params) if show_object else None
+    if features is not None:
+        _draw_object_outline(depth_view, features["mask"], params.preview_scale)
 
     confidence_view = _confidence_view(confidence)
     confidence_view = _upscale(confidence_view, params.preview_scale)
+    if features is not None:
+        _draw_object_outline(confidence_view, features["mask"], params.preview_scale)
 
     amplitude_view = _amplitude_view(amplitude, params)
     amplitude_view = _upscale(amplitude_view, params.preview_scale)
@@ -180,6 +193,39 @@ def _measure(
         "valid_ratio": (count / total) if total else 0.0,
         "roi": {"x": x, "y": y, "w": w, "h": h},
     }
+
+
+def oriented_rectangle(mask: np.ndarray, angle: float | None) -> np.ndarray | None:
+    """Four corners of the object box, square to the cutting travel.
+
+    ``angle`` is the cut direction in the image. The box sides then run along
+    that travel and perpendicular to it.
+    """
+    ys, xs = np.nonzero(mask)
+    if xs.size == 0:
+        return None
+    theta = 0.0 if angle is None else float(angle)
+    cosine = math.cos(theta)
+    sine = math.sin(theta)
+    along = xs * cosine + ys * sine
+    across = -xs * sine + ys * cosine
+    corners = (
+        (float(along.min()), float(across.min())),
+        (float(along.max()), float(across.min())),
+        (float(along.max()), float(across.max())),
+        (float(along.min()), float(across.max())),
+    )
+    points = [
+        [along_value * cosine - across_value * sine, along_value * sine + across_value * cosine]
+        for along_value, across_value in corners
+    ]
+    return np.asarray(points, dtype=np.float64)
+
+
+def _draw_object_outline(image: np.ndarray, mask: np.ndarray, scale: int) -> None:
+    scaled = cv2.resize(mask.astype(np.uint8), (image.shape[1], image.shape[0]), interpolation=cv2.INTER_NEAREST)
+    contours, _hierarchy = cv2.findContours(scaled, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    cv2.drawContours(image, contours, -1, (23, 160, 212), 2)
 
 
 def _draw_roi(

@@ -51,16 +51,41 @@ def parse_segments(source: str) -> list[dict]:
     return segments
 
 
+def cut_direction(source: str, segment_index: int) -> tuple[float, float] | None:
+    """Travel of one cutting position, from its first straight move to its last.
+
+    X is to the right in the depth image and Y is down, matching the camera
+    frame that is added onto the G-code. A marker perpendicular to the cut
+    uses the angle of this vector.
+    """
+    segments = parse_segments(source)
+    if segment_index < 0 or segment_index >= len(segments):
+        return None
+    lines = source.splitlines()
+    points: list[tuple[float, float]] = []
+    for line_index in segments[segment_index]["lines"]:
+        words = _words(lines[line_index])
+        if {"X", "Y"} <= words.keys():
+            points.append((words["X"], words["Y"]))
+    if len(points) < 2:
+        return None
+    dx = points[-1][0] - points[0][0]
+    dy = points[-1][1] - points[0][1]
+    if dx * dx + dy * dy < 1e-6:
+        return None
+    return (dx, dy)
+
+
 def displacement_from_widths(
     baseline: dict,
     current: dict,
 ) -> dict:
-    """Lateral shift from object width and distance; depth shift from range.
+    """Turn an object-feature shift into a G-code translation.
 
-    Physical width comes from the baseline silhouette and its distance.
+    The baseline silhouette and its distance give the physical width.
     Millimetres per pixel on the new frame is that width divided by the new
-    pixel width, so a change in distance rescales the lateral step. Front to
-    back is the difference of the two median distances.
+    pixel width. X and Y are the feature shift in those millimetres. Z is the
+    change in the object's median distance.
     """
     base_width = float(baseline["width_px"])
     current_width = float(current["width_px"])
@@ -68,7 +93,7 @@ def displacement_from_widths(
     current_distance = float(current["distance_mm"])
     focal = float(baseline["fx"])
     if base_width <= 0 or current_width <= 0 or base_distance <= 0 or focal <= 0:
-        raise ValueError("中央物體寬度或距離無效")
+        raise ValueError("校正物件的寬度或距離無效")
     physical_width = base_width * base_distance / focal
     mm_per_pixel = physical_width / current_width
     dx = (float(current["center_u"]) - float(baseline["center_u"])) * mm_per_pixel

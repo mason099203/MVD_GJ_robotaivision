@@ -8,7 +8,19 @@ from pathlib import Path
 
 import numpy as np
 
-from objects_store import ObjectStore, NotFound, diff_params, displacement, measure_central_object, sample_point
+from objects_store import (
+    ObjectStore,
+    NotFound,
+    assign_marks,
+    diff_params,
+    displacement,
+    measure_central_object,
+    sample_point,
+    segment_at,
+    segment_objects,
+    segment_signature,
+    segments_inside,
+)
 from params import Params
 
 
@@ -170,6 +182,89 @@ class ObjectStoreTest(unittest.TestCase):
             self.assertIsNone(store.load_baseline_frame(view["id"]))
             store.delete_object(item["id"])
             self.assertFalse((Path(folder) / "gcode" / f"{item['id']}.nc").exists())
+
+
+def _surfaces(left_mm: float, right_mm: float, origin: int = 10) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    depth = np.full((80, 120), np.nan, dtype=np.float32)
+    confidence = np.zeros_like(depth)
+    amplitude = np.zeros_like(depth)
+    depth[20:50, origin:origin + 30] = left_mm
+    depth[20:50, origin + 30:origin + 60] = right_mm
+    confidence[20:50, origin:origin + 60] = 200
+    amplitude[20:50, origin:origin + 60] = 100
+    return depth, confidence, amplitude
+
+
+class ObjectIdentityTest(unittest.TestCase):
+    def test_hand_drawn_box_keeps_only_the_object_inside(self) -> None:
+        segments = segment_objects(*_surfaces(300, 800), Params())
+        self.assertEqual(len(segments), 2)
+        chosen = min(segments, key=lambda segment: segment["center_u"])
+        kept = segments_inside(segments, {
+            "u": int(chosen["center_u"]) - 2,
+            "v": int(chosen["center_v"]) - 2,
+            "w": 8,
+            "h": 8,
+        })
+        self.assertEqual(len(kept), 1)
+        self.assertAlmostEqual(kept[0]["distance_mm"], chosen["distance_mm"], places=3)
+        with tempfile.TemporaryDirectory() as folder:
+            store = ObjectStore(Path(folder) / "objects.json")
+            item = store.create_object("框選", ONE_CUT)
+            view_id = item["views"][0]["id"]
+            saved = store.set_selection(item["id"], view_id, {"u": 10, "v": 12, "w": 30, "h": 20})
+            self.assertEqual(saved["views"][0]["selection"], {"u": 10, "v": 12, "w": 30, "h": 20})
+            cleared = store.set_selection(item["id"], view_id, None)
+            self.assertIsNone(cleared["views"][0]["selection"])
+            store.delete_object(item["id"])
+
+    def test_confidence_dip_splits_a_same_distance_surface(self) -> None:
+        depth, confidence, amplitude = _surfaces(300, 300)
+        confidence[20:50, 39:41] = 40
+        segments = segment_objects(depth, confidence, amplitude, Params())
+        self.assertEqual(len(segments), 2)
+
+    def test_judgment_range_keeps_only_objects_inside_it(self) -> None:
+        params = Params()
+        params.object_near_mm = 250
+        params.object_far_mm = 450
+        segments = segment_objects(*_surfaces(300, 800), params)
+        self.assertEqual(len(segments), 1)
+        self.assertAlmostEqual(segments[0]["distance_mm"], 300, places=3)
+
+    def test_depth_edge_splits_touching_surfaces(self) -> None:
+        params = Params()
+        separate = segment_objects(*_surfaces(200, 500), params)
+        self.assertEqual(len(separate), 2)
+        same = segment_objects(*_surfaces(200, 210), params)
+        self.assertEqual(len(same), 1)
+
+    def test_same_shape_and_distance_keeps_the_number(self) -> None:
+        params = Params()
+        first = segment_objects(*_surfaces(200, 500), params)
+        mark = segment_signature(first[0])
+        mark["number"] = 1
+        shifted = segment_objects(*_surfaces(210, 510, origin=14), params)
+        numbers = assign_marks(shifted, [mark])
+        self.assertEqual(numbers.count(1), 1)
+        far = segment_objects(*_surfaces(700, 900), params)
+        self.assertNotIn(1, assign_marks(far, [mark]))
+
+    def test_click_toggles_the_same_object(self) -> None:
+        params = Params()
+        segments = segment_objects(*_surfaces(200, 500), params)
+        chosen = segment_at(segments, int(segments[0]["center_u"]), int(segments[0]["center_v"]))
+        self.assertIsNotNone(chosen)
+        self.assertIsNone(segment_at(segments, 1, 1))
+        with tempfile.TemporaryDirectory() as folder:
+            store = ObjectStore(Path(folder) / "objects.json")
+            item = store.create_object("標示", ONE_CUT)
+            view_id = item["views"][0]["id"]
+            marked = store.toggle_mark(item["id"], view_id, segment_signature(chosen))
+            self.assertEqual([mark["number"] for mark in marked["views"][0]["marks"]], [1])
+            cleared = store.toggle_mark(item["id"], view_id, segment_signature(chosen))
+            self.assertEqual(cleared["views"][0]["marks"], [])
+            store.delete_object(item["id"])
 
 
 if __name__ == "__main__":

@@ -111,6 +111,11 @@ class CameraWorker(threading.Thread):
         self._hardware_flip = False
         self._hardware_status: dict = {}
         self._intrinsics: dict = {}
+        self.overlay_lock = threading.Lock()
+        self.show_object = False
+        self.track_marks: list[dict] = []
+        self.cut_angle: float | None = None
+        self.selection: dict | None = None
 
     def stop(self) -> None:
         self._enabled.clear()
@@ -382,7 +387,21 @@ class CameraWorker(threading.Thread):
         depth, confidence, amplitude = prepare_frame(
             depth, confidence, amplitude, params, software_flip
         )
-        views, measure = render_views(depth, confidence, amplitude, params)
+        with self.overlay_lock:
+            show_object = self.show_object
+            marks = [dict(mark) for mark in self.track_marks]
+            cut_angle = self.cut_angle
+            selection = None if self.selection is None else dict(self.selection)
+        views, measure = render_views(
+            depth,
+            confidence,
+            amplitude,
+            params,
+            show_object=show_object,
+            marks=marks,
+            cut_angle=cut_angle,
+            selection=selection,
+        )
         jpeg = {
             name: encode_jpeg(image, params.jpeg_quality)
             for name, image in views.items()

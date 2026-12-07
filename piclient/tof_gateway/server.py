@@ -20,20 +20,30 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from camera import STREAMS, CameraWorker, FrameHub
-from gcode_correct import displacement_from_widths, limit_reason
+from gcode_correct import limit_reason
 from mesh import build_mesh_binary
 from objects_store import (
     NotFound,
     ObjectStore,
+    clean_selection,
+    clean_track_marks,
+    segments_inside,
     diff_params,
     displacement,
     intrinsics_changed,
+    feature_displacement,
     measure_central_object,
     point_from_metrics,
     sample_point,
+    segment_at,
+    segment_objects,
+    segment_signature,
 )
 from params import PRESETS, Params, apply_preset, apply_updates
 from servo_swing import ServoSwitch
+
+
+_UNSET = object()
 
 
 STREAM_INFO = {
@@ -54,7 +64,7 @@ STREAM_INFO = {
 
 class Gateway:
     def __init__(self, options: dict) -> None:
-        self.params = Params(max_range_mm=4000)
+        self.params = Params(max_range_mm=1000)
         self.params_lock = threading.Lock()
         self.hub = FrameHub()
         self.worker = CameraWorker(self.hub, self.params, self.params_lock, options)
@@ -86,6 +96,76 @@ class Gateway:
         except RuntimeError:
             pass
         self.servo.close()
+
+    def overlay_status(self) -> dict:
+        with self.worker.overlay_lock:
+            angle = self.worker.cut_angle
+            return {
+                "show_object": bool(self.worker.show_object),
+                "marks": clean_track_marks(self.worker.track_marks),
+                "cut_angle": None if angle is None else round(float(angle), 5),
+                "selection": clean_selection(self.worker.selection),
+            }
+
+    def set_overlay(
+        self,
+        show_object: bool,
+        marks: object = None,
+        *,
+        object_id: str | None = None,
+        view_id: str | None = None,
+        selection: object = _UNSET,
+    ) -> dict:
+        cleaned = None if marks is None else clean_track_marks(marks)
+        angle = None
+        if object_id and view_id:
+            try:
+                angle = self.objects.cut_angle(str(object_id), str(view_id))
+            except NotFound:
+                angle = None
+        chosen = _UNSET if selection is _UNSET else clean_selection(selection, strict=selection is not None)
+        with self.worker.overlay_lock:
+            self.worker.show_object = bool(show_object)
+            if cleaned is not None:
+                self.worker.track_marks = cleaned
+            if object_id is not None or view_id is not None:
+                self.worker.cut_angle = angle
+            if chosen is not _UNSET:
+                self.worker.selection = chosen
+        return self.overlay_status()
+
+    def set_view_selection(self, object_id: str, view_id: str, selection: object) -> dict:
+        item = self.objects.set_selection(object_id, view_id, selection)
+        view = next(entry for entry in item["views"] if entry["id"] == view_id)
+        self.set_overlay(
+            self.overlay_status()["show_object"],
+            view.get("marks") or [],
+            object_id=object_id,
+            view_id=view_id,
+            selection=view.get("selection"),
+        )
+        return item
+
+    def mark_at(self, object_id: str, view_id: str, u: int, v: int) -> dict:
+        raw = self._grab_frame()
+        with self.params_lock:
+            params = self.params.copy()
+        segments = segment_objects(raw["depth"], raw["confidence"], raw["amplitude"], params)
+        _item, view = self.objects.get_view(object_id, view_id)
+        segments = segments_inside(segments, view.get("selection"))
+        chosen = segment_at(segments, u, v)
+        if chosen is None:
+            raise ValueError("這個位置沒有可標示的物體")
+        item = self.objects.toggle_mark(object_id, view_id, segment_signature(chosen))
+        view = next(entry for entry in item["views"] if entry["id"] == view_id)
+        self.set_overlay(
+            self.overlay_status()["show_object"],
+            view.get("marks") or [],
+            object_id=object_id,
+            view_id=view_id,
+            selection=view.get("selection"),
+        )
+        return item
 
     def shutter_status(self) -> dict:
         _, _, camera = self.hub.snapshot()
@@ -256,7 +336,7 @@ class Gateway:
             time.sleep(0.05)
         raise RuntimeError("尚未收到深度幀，請先開啟遮片與 TOF")
 
-    def _measure_live(self, raw: dict) -> tuple[dict, dict]:
+    def _measure_live(self, raw: dict, cut_angle: float | None = None) -> tuple[dict, dict]:
         with self.params_lock:
             params = self.params.copy()
         metrics = measure_central_object(
@@ -266,6 +346,7 @@ class Gateway:
             params,
             raw["intrinsics"],
             software_flip=bool(raw["status"].get("software_flip")),
+            cut_angle=cut_angle,
         )
         return metrics, params.to_dict()
 
@@ -292,8 +373,9 @@ class Gateway:
             raise
 
     def capture_baseline(self, object_id: str, view_id: str) -> dict:
+        angle = self.objects.cut_angle(object_id, view_id)
         raw = self._grab_frame()
-        metrics, params = self._measure_live(raw)
+        metrics, params = self._measure_live(raw, angle)
         return self.objects.save_baseline_frame(
             object_id,
             view_id,
@@ -321,19 +403,19 @@ class Gateway:
         stored = self.objects.load_baseline_frame(view_id)
         if stored is None:
             raise ValueError("基準圖片遺失，請重新拍攝")
-        baseline_params = Params()
-        apply_updates(baseline_params, view.get("params") or {})
-        baseline = measure_central_object(
+        raw = self._grab_frame()
+        with self.params_lock:
+            params = self.params.copy()
+        delta = feature_displacement(
             stored["depth"],
             stored["confidence"],
             stored["amplitude"],
-            baseline_params,
+            raw["depth"],
+            raw["confidence"],
+            raw["amplitude"],
+            params,
             stored["intrinsics"],
-            software_flip=False,
         )
-        raw = self._grab_frame()
-        current, _params = self._measure_live(raw)
-        delta = displacement_from_widths(baseline, current)
         limit = float(item.get("max_correction_mm") or 5)
         reason = limit_reason(delta, limit)
         applied = reason is None
@@ -372,6 +454,8 @@ def make_handler(gateway: Gateway):
                 self._json(200, {"presets": PRESETS})
             elif path == "/api/v1/servo":
                 self._json(200, gateway.shutter_status())
+            elif path == "/api/v1/overlay":
+                self._json(200, gateway.overlay_status())
             elif path == "/api/v1/mesh":
                 self._mesh()
             elif path == "/api/v1/intrinsics":
@@ -410,6 +494,9 @@ def make_handler(gateway: Gateway):
             if path == "/api/v1/servo":
                 self._set_servo()
                 return
+            if path == "/api/v1/overlay":
+                self._set_overlay()
+                return
             if path == "/api/v1/objects" or path.startswith("/api/v1/objects/") or path == "/api/v1/recognize":
                 self._objects("POST")
                 return
@@ -443,6 +530,25 @@ def make_handler(gateway: Gateway):
                 with gateway.params_lock:
                     apply_updates(gateway.params, updates)
                     payload = _params_payload(gateway)
+            except ValueError as exc:
+                self._json(400, {"error": str(exc)})
+                return
+            self._json(200, payload)
+
+        def _set_overlay(self) -> None:
+            try:
+                body = _read_json(self)
+                marks = body.get("marks") if "marks" in body else None
+                object_id = body.get("object_id") if "object_id" in body else None
+                view_id = body.get("view_id") if "view_id" in body else None
+                selection = body.get("selection") if "selection" in body else _UNSET
+                payload = gateway.set_overlay(
+                    bool(body.get("show_object")),
+                    marks,
+                    object_id=None if object_id in (None, "") else str(object_id),
+                    view_id=None if view_id in (None, "") else str(view_id),
+                    selection=selection,
+                )
             except ValueError as exc:
                 self._json(400, {"error": str(exc)})
                 return
@@ -546,6 +652,16 @@ def make_handler(gateway: Gateway):
                     if action == "correct":
                         payload = gateway.correct_view(object_id, view_id)
                         self._json(200, payload)
+                        return
+                    if action == "marks":
+                        body = _read_json(self)
+                        item = gateway.mark_at(object_id, view_id, _pixel(body, "u"), _pixel(body, "v"))
+                        self._json(200, {"object": item})
+                        return
+                    if action == "selection":
+                        body = _read_json(self)
+                        item = gateway.set_view_selection(object_id, view_id, body.get("selection"))
+                        self._json(200, {"object": item})
                         return
                 if len(parts) == 4 and parts[0] == "objects" and parts[2] == "views":
                     object_id, view_id = parts[1], parts[3]
@@ -740,8 +856,8 @@ def _page() -> str:
   h1 { font-size: 22px; margin: 0 0 6px; }
   h2 { font-size: 15px; margin: 0 0 10px; font-weight: 600; }
   p { margin: 0; color: #b7b0a4; }
-  .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
-  figure.panel { margin: 0; background: #1c2128; border: 1px solid #30363d; display: flex; flex-direction: column; }
+  .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 420px)); gap: 12px; justify-content: start; }
+  figure.panel { margin: 0; max-width: 420px; background: #1c2128; border: 1px solid #30363d; display: flex; flex-direction: column; }
   .panel-toolbar { display: flex; gap: 8px; align-items: center; padding: 8px 10px; border-bottom: 1px solid #30363d; }
   .panel-toolbar select { flex: 1; min-width: 0; }
   .panel-toolbar .panel-path { font-size: 12px; color: #b7b0a4; white-space: nowrap; }
@@ -787,8 +903,9 @@ def _page() -> str:
   .row input[type=text] { flex: 1; min-width: 120px; }
   .list { display: flex; flex-direction: column; gap: 6px; }
   .list button { text-align: left; }
-  .shot { position: relative; background: #000; }
-  .shot img { width: 100%; height: auto; display: block; cursor: crosshair; }
+  .shot { position: relative; background: #000; max-width: 420px; }
+  .shot img { width: 100%; height: auto; display: block; cursor: crosshair; touch-action: none; user-select: none; }
+  .select-box { position: absolute; border: 2px solid #fff; background: rgba(255, 255, 255, 0.12); pointer-events: none; box-sizing: border-box; }
   .mark {
     position: absolute; width: 16px; height: 16px; margin: -8px 0 0 -8px;
     border: 2px solid #d4a017; border-radius: 50%; pointer-events: none;
@@ -799,7 +916,8 @@ def _page() -> str:
   .meta { margin: 0; font: 13px/1.55 ui-monospace, "Cascadia Mono", monospace; white-space: pre-wrap; }
   .warn { color: #e0b15a; }
   @media (max-width: 900px) {
-    .grid, .bars, .settings, .split { grid-template-columns: 1fr; }
+    .grid { grid-template-columns: minmax(0, 420px); }
+    .bars, .settings, .split { grid-template-columns: 1fr; }
     .wide { grid-column: auto; flex-wrap: wrap; }
     label.bar { grid-template-columns: 1fr; }
   }
@@ -906,7 +1024,10 @@ def _page() -> str:
       <div class="shot">
         <img id="object-depth" alt="深度畫面">
         <div class="mark" id="object-mark" hidden></div>
+        <div class="select-box" id="object-select" hidden></div>
       </div>
+      <p class="meta" id="mark-hint">視野中要校正的物件會先降噪再取邊緣。校正辨識比較前後兩張圖的特徵位移，平移原先 G-code 的 XYZ，並把輪廓畫在置信度畫面上。</p>
+      <div class="row"><button type="button" id="object-clear-select" disabled>清除框選</button></div>
       <div class="row">
         <input id="view-name" type="text" maxlength="40" placeholder="位置名稱" disabled>
         <button type="button" id="view-rerecord" disabled>拍攝基準圖片</button>
@@ -940,7 +1061,7 @@ def _page() -> str:
         <button type="button" id="rec-baseline" disabled>拍攝基準圖片</button>
         <button type="button" id="rec-correct" disabled>進行校正辨識</button>
       </div>
-      <p id="rec-note">機械手停在該段要開噴頭的位置後，先拍攝基準圖片。之後按校正辨識，用新畫面和基準比較。偏移任一軸超過校正上限時不改程式。</p>
+      <p id="rec-note">機械手停在該段要開噴頭的位置後，先拍攝基準圖片。校正辨識把前後兩張圖降噪、取出視野中的物件特徵，再平移原先 G-code 的 XYZ。偏移任一軸超過校正上限時不改程式。</p>
     </div>
     <div class="card">
       <h2>位移</h2>
@@ -1054,6 +1175,8 @@ initViewPanels();
 const BARS = [
   {key: "min_range_mm", label: "min-range", min: 0, max: 6000, step: 1, unit: "mm"},
   {key: "max_range_mm", label: "max-range", min: 0, max: 6000, step: 1, unit: "mm"},
+  {key: "object_near_mm", label: "判斷近距", min: 0, max: 6000, step: 1, unit: "mm"},
+  {key: "object_far_mm", label: "判斷遠距", min: 0, max: 6000, step: 1, unit: "mm"},
   {key: "exposure", label: "exposure", min: 0, max: 3000, step: 1, unit: ""},
   {key: "confidence", label: "confidence", min: 0, max: 255, step: 1, unit: ""},
   {key: "amplitude_threshold", label: "amplitude", min: 0, max: 16, step: 1, unit: "", amplitude: true},
@@ -1149,6 +1272,14 @@ function linkRange(key, value) {
   if (key === "max_range_mm" && value < Number(bar("min_range_mm").exact.value)) {
     show(bar("min_range_mm"), value);
     return {min_range_mm: value};
+  }
+  if (key === "object_near_mm" && value > Number(bar("object_far_mm").exact.value)) {
+    show(bar("object_far_mm"), value);
+    return {object_far_mm: value};
+  }
+  if (key === "object_far_mm" && value < Number(bar("object_near_mm").exact.value)) {
+    show(bar("object_near_mm"), value);
+    return {object_near_mm: value};
   }
   return {};
 }
@@ -1421,6 +1552,45 @@ document.querySelector("#settings").addEventListener("submit", save);
 document.querySelectorAll("[data-preset]").forEach((button) => {
   button.addEventListener("click", () => preset(button.dataset.preset));
 });
+function activeTarget() {
+  if (!document.querySelector("#page-objects").hidden) {
+    const view = currentView();
+    return {
+      marks: view && view.marks ? view.marks : [],
+      object_id: objectId || "",
+      view_id: view ? view.id : "",
+      selection: view && view.selection ? view.selection : null
+    };
+  }
+  if (!document.querySelector("#page-recognize").hidden) {
+    const item = catalog.find((entry) => entry.id === document.querySelector("#rec-object").value);
+    const selected = document.querySelector("#rec-view").value;
+    const view = item && item.views.find((entry) => entry.id === selected);
+    return {
+      marks: view && view.marks ? view.marks : [],
+      object_id: item ? item.id : "",
+      view_id: view ? view.id : "",
+      selection: view && view.selection ? view.selection : null
+    };
+  }
+  return {marks: [], object_id: "", view_id: "", selection: null};
+}
+async function pushOverlay() {
+  const target = activeTarget();
+  const judging = document.querySelector("#page-preview").hidden;
+  await api("/api/v1/overlay", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({
+      show_object: judging,
+      marks: target.marks,
+      object_id: target.object_id,
+      view_id: target.view_id,
+      selection: target.selection
+    })
+  });
+}
+pushOverlay().catch(() => {});
 document.querySelector("#shutter-btn").addEventListener("click", toggleShutter);
 document.querySelector("#tof-btn").addEventListener("click", toggleTof);
 document.querySelector("#link-mode").addEventListener("change", setLinkMode);
@@ -1433,7 +1603,7 @@ setInterval(pollMesh, 120);
 animate();
 
 const sensor = {width: 0, height: 0};
-const OBJECT_HINT = "新增物件時貼上或匯入 G-code，噴頭每開閉一次就自動產生一個位置。";
+const OBJECT_HINT = "選擇位置後，點深度畫面上的物體標示。再點一次取消。";
 let catalog = [];
 let objectId = null;
 let viewId = null;
@@ -1455,6 +1625,7 @@ function showPage(name) {
     if (!image.getAttribute("src")) image.src = "/stream/depth";
     loadObjects();
   }
+  if (name === "preview") pushOverlay().catch(() => {});
 }
 document.querySelectorAll("[data-page]").forEach((button) => {
   button.addEventListener("click", () => showPage(button.dataset.page));
@@ -1477,6 +1648,34 @@ function currentObject() {
 function currentView() {
   const item = currentObject();
   return item ? item.views.find((view) => view.id === viewId) || null : null;
+}
+function markLines(view) {
+  const marks = (view && view.marks) || [];
+  const framed = view && view.selection ? "已限定搜尋範圍" : "搜尋視野中心";
+  const listed = marks.length
+    ? marks.map((mark) => `物件 ${mark.number}　距離 ${fmt(mark.distance_mm)} mm　寬 ${mark.width_px} px`).join("；")
+    : "視野中要校正的物件，且要落在判斷距離內。";
+  return `${framed}；${listed}`;
+}
+function placeSelection(selection) {
+  const box = document.querySelector("#object-select");
+  if (!selection || !sensor.width || !sensor.height) {
+    box.hidden = true;
+    return;
+  }
+  box.hidden = false;
+  box.style.left = `${selection.u / sensor.width * 100}%`;
+  box.style.top = `${selection.v / sensor.height * 100}%`;
+  box.style.width = `${selection.w / sensor.width * 100}%`;
+  box.style.height = `${selection.h / sensor.height * 100}%`;
+}
+function sensorPoint(clientX, clientY, rect) {
+  const u = Math.floor((clientX - rect.left) / rect.width * sensor.width);
+  const v = Math.floor((clientY - rect.top) / rect.height * sensor.height);
+  return {
+    u: Math.min(sensor.width - 1, Math.max(0, u)),
+    v: Math.min(sensor.height - 1, Math.max(0, v))
+  };
 }
 function placeMark(mark, point, frame) {
   const width = frame && frame.width;
@@ -1506,6 +1705,7 @@ async function loadObjects() {
     if (viewId && !currentView()) viewId = null;
     paintObjects();
     fillRecognizeSelects();
+    pushOverlay().catch(() => {});
   } catch (error) {
     objectNote(error.message, true);
   }
@@ -1549,12 +1749,15 @@ function paintObjects() {
   document.querySelector("#gcode-export").disabled = !item || !item.program || !item.program.imported;
   paintViews(item);
   paintProgram(item);
+  if (!document.querySelector("#page-objects").hidden) pushOverlay().catch(() => {});
 }
 function paintViews(item) {
   const list = document.querySelector("#view-list");
   list.replaceChildren();
   const view = currentView();
   document.querySelector("#view-rerecord").disabled = !view;
+  document.querySelector("#object-clear-select").disabled = !view || !view.selection;
+  if (!depthDrag) document.querySelector("#object-select").hidden = true;
   document.querySelector("#view-correct").disabled = !view;
   document.querySelector("#view-rename").disabled = !view;
   document.querySelector("#view-delete").disabled = !view;
@@ -1568,7 +1771,8 @@ function paintViews(item) {
       button.type = "button";
       const point = entry.point;
       const mark = entry.image ? `基準圖 Z ${fmt(entry.image.distance_mm)}` : "尚未拍攝基準圖";
-      button.textContent = point ? `${entry.name}　${mark}　點 Z ${fmt(point.distance_mm)} mm` : `${entry.name}　${mark}`;
+      const tagged = (entry.marks || []).length ? `已標示 ${(entry.marks || []).length}` : "未標示";
+      button.textContent = point ? `${entry.name}　${mark}　${tagged}` : `${entry.name}　${mark}　${tagged}`;
       if (entry.id === viewId) button.className = "on";
       button.addEventListener("click", () => {
         viewId = entry.id;
@@ -1579,31 +1783,31 @@ function paintViews(item) {
       list.append(button);
     }
   }
-  const shown = picked || (view && view.point);
-  const frame = picked ? sensor : ((view && view.point.frame) || sensor);
-  placeMark(document.querySelector("#object-mark"), shown, frame);
+  document.querySelector("#object-mark").hidden = true;
   const meta = document.querySelector("#view-meta");
   if (!view) {
-    meta.textContent = picked ? `已選像素 ${picked.u}, ${picked.v}，尚未記錄` : "尚未記錄視角";
+    meta.textContent = "選擇位置後，點深度畫面標示判斷物件";
     return;
   }
   const point = view.point;
   const image = view.image;
   if (!point) {
-    meta.textContent = image
-      ? `${view.name}　已有基準圖　寬 ${image.width_px} px　距離 ${fmt(image.distance_mm)} mm`
+    const baseline = image
+      ? `${view.name}　已有基準圖　物件寬 ${image.width_px} px　距離 ${fmt(image.distance_mm)} mm`
       : `${view.name}　尚未拍攝基準圖片`;
+    meta.textContent = `${baseline}；${markLines(view)}`;
     return;
   }
   const params = view.params || {};
   meta.textContent = [
-    image ? `${view.name}　已有基準圖　寬 ${image.width_px} px　距離 ${fmt(image.distance_mm)} mm` : `${view.name}　尚未拍攝基準圖片`,
+    image ? `${view.name}　已有基準圖　物件寬 ${image.width_px} px　距離 ${fmt(image.distance_mm)} mm` : `${view.name}　尚未拍攝基準圖片`,
     `中央點 像素 ${point.u}, ${point.v}`,
     `距離 Z ${fmt(point.distance_mm)} mm`,
     `左右 X ${fmt(point.x_mm)} mm　高度 Y ${fmt(point.y_mm)} mm`,
     `量程 ${params.range_mm}　曝光 ${params.exposure}　置信度 ${params.confidence}`,
     `距離範圍 ${params.min_range_mm}–${params.max_range_mm} mm`,
-    `翻轉 水平 ${params.hflip ? "開" : "關"}　垂直 ${params.vflip ? "開" : "關"}`
+    `翻轉 水平 ${params.hflip ? "開" : "關"}　垂直 ${params.vflip ? "開" : "關"}`,
+    markLines(view)
   ].join("\\n");
 }
 function paintProgram(item) {
@@ -1658,24 +1862,92 @@ function fillRecognizeViews() {
   document.querySelector("#rec-baseline").disabled = !ready;
   document.querySelector("#rec-correct").disabled = !ready;
 }
-document.querySelector("#object-depth").addEventListener("click", (event) => {
-  if (!currentObject()) {
-    objectNote("請先選擇或新增物件", true);
+function rememberObject(payload) {
+  const index = catalog.findIndex((item) => item.id === payload.object.id);
+  if (index >= 0) catalog[index] = payload.object;
+  paintObjects();
+  fillRecognizeSelects();
+}
+async function markPixel(view, u, v) {
+  const payload = await api(`/api/v1/objects/${objectId}/views/${view.id}/marks`, {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({u, v})
+  });
+  rememberObject(payload);
+  const updated = currentView();
+  objectNote(updated && (updated.marks || []).length ? `已標示 ${(updated.marks || []).length} 個判斷物件` : "已取消標示");
+  await pushOverlay();
+}
+async function saveSelection(view, selection) {
+  const payload = await api(`/api/v1/objects/${objectId}/views/${view.id}/selection`, {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({selection})
+  });
+  rememberObject(payload);
+  objectNote(selection ? "已限定視野中心的搜尋範圍" : "已清除搜尋範圍");
+  document.querySelector("#object-select").hidden = true;
+  await pushOverlay();
+}
+const depthImage = document.querySelector("#object-depth");
+let depthDrag = null;
+depthImage.addEventListener("pointerdown", (event) => {
+  if (event.button !== 0) return;
+  const view = currentView();
+  if (!currentObject() || !view) {
+    objectNote("請先選擇位置，再框選物體", true);
     return;
   }
-  const rect = event.currentTarget.getBoundingClientRect();
-  if (!sensor.width || !sensor.height) {
+  const rect = depthImage.getBoundingClientRect();
+  if (!sensor.width || !sensor.height || !rect.width || !rect.height) {
     objectNote("尚未收到畫面，請先開啟遮片與 TOF", true);
     return;
   }
-  const u = Math.floor((event.clientX - rect.left) / rect.width * sensor.width);
-  const v = Math.floor((event.clientY - rect.top) / rect.height * sensor.height);
-  picked = {
-    u: Math.min(sensor.width - 1, Math.max(0, u)),
-    v: Math.min(sensor.height - 1, Math.max(0, v))
+  depthDrag = {pointerId: event.pointerId, x: event.clientX, y: event.clientY, rect, viewId: view.id};
+  depthImage.setPointerCapture(event.pointerId);
+});
+depthImage.addEventListener("pointermove", (event) => {
+  if (!depthDrag || event.pointerId !== depthDrag.pointerId) return;
+  const start = sensorPoint(depthDrag.x, depthDrag.y, depthDrag.rect);
+  const end = sensorPoint(event.clientX, event.clientY, depthDrag.rect);
+  placeSelection({
+    u: Math.min(start.u, end.u),
+    v: Math.min(start.v, end.v),
+    w: Math.abs(end.u - start.u) + 1,
+    h: Math.abs(end.v - start.v) + 1
+  });
+});
+depthImage.addEventListener("pointerup", async (event) => {
+  if (!depthDrag || event.pointerId !== depthDrag.pointerId) return;
+  const drag = depthDrag;
+  depthDrag = null;
+  const view = currentView();
+  if (!view || view.id !== drag.viewId) return;
+  const start = sensorPoint(drag.x, drag.y, drag.rect);
+  const end = sensorPoint(event.clientX, event.clientY, drag.rect);
+  const selection = {
+    u: Math.min(start.u, end.u),
+    v: Math.min(start.v, end.v),
+    w: Math.abs(end.u - start.u) + 1,
+    h: Math.abs(end.v - start.v) + 1
   };
-  objectNote(OBJECT_HINT);
-  paintViews(currentObject());
+  try {
+    if (selection.w < 4 || selection.h < 4) await markPixel(view, start.u, start.v);
+    else await saveSelection(view, selection);
+  } catch (error) {
+    objectNote(error.message, true);
+    document.querySelector("#object-select").hidden = true;
+  }
+});
+document.querySelector("#object-clear-select").addEventListener("click", async () => {
+  const view = currentView();
+  if (!view) return;
+  try {
+    await saveSelection(view, null);
+  } catch (error) {
+    objectNote(error.message, true);
+  }
 });
 document.querySelector("#object-gcode-file").addEventListener("change", async (event) => {
   const file = event.target.files && event.target.files[0];
@@ -1788,11 +2060,15 @@ document.querySelector("#rec-object").addEventListener("change", () => {
   document.querySelector("#rec-mark").hidden = true;
   document.querySelector("#rec-meta").textContent = "選擇視角後，拍攝基準或進行校正";
   document.querySelector("#rec-diff").textContent = "";
+  pushOverlay().catch(() => {});
 });
 document.querySelector("#rec-view").addEventListener("change", () => {
   fillRecognizeViews();
-  document.querySelector("#rec-meta").textContent = "選擇視角後，拍攝基準或進行校正";
+  const item = catalog.find((entry) => entry.id === document.querySelector("#rec-object").value);
+  const view = item && item.views.find((entry) => entry.id === document.querySelector("#rec-view").value);
+  document.querySelector("#rec-meta").textContent = view ? markLines(view) : "選擇視角後，拍攝基準或進行校正";
   document.querySelector("#rec-diff").textContent = "";
+  pushOverlay().catch(() => {});
 });
 document.querySelector("#rec-baseline").addEventListener("click", () => {
   const selected = document.querySelector("#rec-object").value;

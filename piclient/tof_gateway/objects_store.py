@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import threading
 import uuid
 from datetime import datetime, timezone
@@ -15,6 +16,8 @@ import numpy as np
 from gcode_correct import (
     DEFAULT_MAX_CORRECTION_MM,
     clean_limit,
+    cut_direction,
+    displacement_from_widths,
     parse_segments,
     render_program,
 )
@@ -95,24 +98,14 @@ def sample_point(
     }
 
 
-def measure_central_object(
+def central_component_mask(
     depth: np.ndarray,
     confidence: np.ndarray,
     amplitude: np.ndarray,
     params: Params,
-    intrinsics: dict,
-    *,
-    software_flip: bool = False,
-) -> dict:
-    """Measure the object closest to the middle of a depth frame.
-
-    Width is the silhouette's horizontal span in pixels. Distance is the
-    median depth of that silhouette. The returned intrinsics are already in
-    display orientation, so a saved frame can be measured again without
-    flipping a second time.
-    """
+) -> np.ndarray | None:
+    """Boolean mask of the valid object closest to the middle of the frame."""
     height, width = depth.shape[:2]
-    fx, fy, cx, cy = _display_intrinsics(intrinsics, params, width, height, software_flip)
     depth_mm = np.asarray(depth, dtype=np.float32)
     valid = (
         np.isfinite(depth_mm)
@@ -135,16 +128,310 @@ def measure_central_object(
         center_v = float(centroids[label, 1])
         dist = (center_u - mid_u) ** 2 + (center_v - mid_v) ** 2
         if chosen is None or dist < chosen_dist:
-            chosen = (label, box_w, center_u, center_v)
+            chosen = label
             chosen_dist = dist
     if chosen is None:
-        raise ValueError("中央物體沒有有效深度")
-    label, box_w, center_u, center_v = chosen
-    distance = float(np.median(depth_mm[labels == label]))
-    if not np.isfinite(distance) or distance <= 0 or fx <= 0 or fy <= 0:
-        raise ValueError("中央物體沒有有效深度")
+        return None
+    return labels == chosen
+
+
+def _run_containing_zero(
+    position: np.ndarray,
+    depth_values: np.ndarray,
+    confidence_values: np.ndarray,
+) -> tuple[float, float] | None:
+    """Inclusive bounds of the contiguous run that crosses coordinate 0."""
+    if position.size == 0:
+        return None
+    order = np.argsort(position, kind="mergesort")
+    pos = position[order]
+    dep = depth_values[order]
+    con = confidence_values[order]
+    start = 0
+    for index in range(1, int(pos.size) + 1):
+        split = index == pos.size
+        if not split:
+            gap = float(pos[index] - pos[index - 1])
+            depth_jump = abs(float(dep[index] - dep[index - 1]))
+            confidence_drop = abs(float(con[index] - con[index - 1]))
+            split = gap > 1.6 or depth_jump > DEPTH_EDGE_MM or confidence_drop >= CONF_EDGE
+        if not split:
+            continue
+        if float(pos[start]) <= 0.0 <= float(pos[index - 1]):
+            return (float(pos[start]), float(pos[index - 1]))
+        start = index
+    return None
+
+
+def find_parallel_lines(
+    depth: np.ndarray,
+    confidence: np.ndarray,
+    amplitude: np.ndarray,
+    params: Params,
+    cut_angle: float | None = None,
+) -> dict | None:
+    """Two lines through the view center, parallel to the cutting travel.
+
+    The lines run along the cut. The gap between them is the cutting distance,
+    measured where a line through the image center crosses the surface.
+    A missing angle is treated as a downward cut, so the lines are vertical.
+    """
+    theta = math.pi / 2.0 if cut_angle is None else float(cut_angle)
+    along_u = math.cos(theta)
+    along_v = math.sin(theta)
+    across_u = math.sin(theta)
+    across_v = -math.cos(theta)
+    depth_mm = np.asarray(depth, dtype=np.float32)
+    conf = np.asarray(confidence, dtype=np.float32)
+    height, width = depth_mm.shape[:2]
+    center_u = (width - 1) / 2.0
+    center_v = (height - 1) / 2.0
+    valid = (
+        np.isfinite(depth_mm)
+        & (depth_mm >= params.min_range_mm)
+        & (depth_mm <= params.max_range_mm)
+        & (depth_mm >= params.object_near_mm)
+        & (depth_mm <= params.object_far_mm)
+        & (conf >= params.confidence)
+        & (np.asarray(amplitude, dtype=np.float32) >= params.amplitude_threshold)
+    )
+    ys, xs = np.nonzero(valid)
+    if xs.size == 0:
+        return None
+    du = xs.astype(np.float64) - center_u
+    dv = ys.astype(np.float64) - center_v
+    along = du * along_u + dv * along_v
+    across = du * across_u + dv * across_v
+    sampled_depth = depth_mm[ys, xs]
+    sampled_conf = conf[ys, xs]
+
+    def edge_is_real(station: int, edge: float, sign: float) -> bool:
+        u = center_u + station * along_u + (edge + sign * 1.25) * across_u
+        v = center_v + station * along_v + (edge + sign * 1.25) * across_v
+        ui = int(math.floor(u + 0.5))
+        vi = int(math.floor(v + 0.5))
+        if ui < 0 or vi < 0 or ui >= width or vi >= height or not bool(valid[vi, ui]):
+            return 0 <= ui < width and 0 <= vi < height and not bool(valid[vi, ui])
+        eu = int(math.floor(center_u + station * along_u + edge * across_u + 0.5))
+        ev = int(math.floor(center_v + station * along_v + edge * across_v + 0.5))
+        if not (0 <= eu < width and 0 <= ev < height) or not bool(valid[ev, eu]):
+            return True
+        if abs(float(depth_mm[vi, ui] - depth_mm[ev, eu])) > DEPTH_EDGE_MM:
+            return True
+        return abs(float(conf[vi, ui] - conf[ev, eu])) >= CONF_EDGE
+
+    lefts: list[float] = []
+    rights: list[float] = []
+    for station in range(-10, 11):
+        chosen = np.abs(along - station) <= 0.5
+        if not np.any(chosen):
+            continue
+        bounds = _run_containing_zero(across[chosen], sampled_depth[chosen], sampled_conf[chosen])
+        if bounds is None:
+            continue
+        left, right = bounds
+        if right - left < 1.0:
+            continue
+        if not edge_is_real(station, left, -1.0) or not edge_is_real(station, right, 1.0):
+            continue
+        lefts.append(left)
+        rights.append(right)
+    if not lefts:
+        return None
+    left = float(np.median(np.asarray(lefts)))
+    right = float(np.median(np.asarray(rights)))
+    if right - left < 1.0:
+        return None
+    between = (across >= left - 0.5) & (across <= right + 0.5)
+    if not np.any(between):
+        return None
+    along_bounds = _run_containing_zero(along[between], sampled_depth[between], sampled_conf[between])
+    if along_bounds is None:
+        return None
+    along_lo, along_hi = along_bounds
+    kept = between & (along >= along_lo) & (along <= along_hi)
+    if int(np.count_nonzero(kept)) < 8:
+        return None
+    distance = float(np.median(sampled_depth[kept]))
+    if not np.isfinite(distance) or distance <= 0:
+        return None
+    along_mid = float(np.mean(along[kept]))
+    across_mid = (left + right) / 2.0
     return {
-        "width_px": int(box_w),
+        "gap_px": (right - left) + 1.0,
+        "center_u": center_u + along_mid * along_u + across_mid * across_u,
+        "center_v": center_v + along_mid * along_v + across_mid * across_v,
+        "distance_mm": distance,
+        "lines": (
+            (
+                (center_u + along_lo * along_u + left * across_u, center_v + along_lo * along_v + left * across_v),
+                (center_u + along_hi * along_u + left * across_u, center_v + along_hi * along_v + left * across_v),
+            ),
+            (
+                (center_u + along_lo * along_u + right * across_u, center_v + along_lo * along_v + right * across_v),
+                (center_u + along_hi * along_u + right * across_u, center_v + along_hi * along_v + right * across_v),
+            ),
+        ),
+    }
+
+
+def denoise_frame(
+    depth: np.ndarray,
+    confidence: np.ndarray,
+    amplitude: np.ndarray,
+    params: Params,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Median-filter the object and leave empty pixels empty.
+
+    A pixel is smoothed only when most of its neighborhood is already valid,
+    so the silhouette is not eaten by the invalid background.
+    """
+    depth_mm = np.asarray(depth, dtype=np.float32)
+    conf = np.asarray(confidence, dtype=np.float32)
+    amp = np.asarray(amplitude, dtype=np.float32)
+    valid = (
+        np.isfinite(depth_mm)
+        & (depth_mm >= params.min_range_mm)
+        & (depth_mm <= params.max_range_mm)
+        & (depth_mm >= params.object_near_mm)
+        & (depth_mm <= params.object_far_mm)
+        & (conf >= params.confidence)
+        & (amp >= params.amplitude_threshold)
+    )
+    kernel_size = 3
+    filled = np.where(valid, depth_mm, 0).astype(np.float32)
+    median_depth = cv2.medianBlur(filled, kernel_size)
+    median_conf = cv2.medianBlur(np.clip(np.nan_to_num(conf), 0, 255).astype(np.uint8), kernel_size)
+    count = cv2.filter2D(
+        valid.astype(np.float32),
+        cv2.CV_32F,
+        np.ones((kernel_size, kernel_size), np.float32),
+        borderType=cv2.BORDER_CONSTANT,
+    )
+    majority = count >= (kernel_size * kernel_size) / 2.0
+    denoised = np.full(depth_mm.shape, np.nan, dtype=np.float32)
+    keep = valid & majority
+    denoised[keep] = median_depth[keep]
+    denoised[valid & ~majority] = depth_mm[valid & ~majority]
+    conf_out = np.zeros(conf.shape, dtype=np.float32)
+    conf_out[keep] = median_conf[keep]
+    conf_out[valid & ~majority] = conf[valid & ~majority]
+    fill = (~valid) & majority & (median_depth > 0) & (median_conf >= params.confidence)
+    denoised[fill] = median_depth[fill]
+    conf_out[fill] = median_conf[fill]
+    return denoised, conf_out, amp
+
+
+def object_features(
+    depth: np.ndarray,
+    confidence: np.ndarray,
+    amplitude: np.ndarray,
+    params: Params,
+) -> dict | None:
+    """Denoise, then take the outline of the object being corrected."""
+    denoised, conf, amp = denoise_frame(depth, confidence, amplitude, params)
+    height, width = denoised.shape[:2]
+    chosen = central_segment(segment_objects(denoised, conf, amp, params), width, height)
+    if chosen is None:
+        return None
+    mask = chosen["mask"]
+    ys, xs = np.nonzero(mask)
+    if xs.size < 8:
+        return None
+    distance = float(np.median(denoised[mask]))
+    if not np.isfinite(distance) or distance <= 0:
+        return None
+    outline = cv2.morphologyEx(mask.astype(np.uint8), cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8))
+    return {
+        "mask": mask,
+        "edge": outline.astype(np.float32),
+        "width_px": int(xs.max() - xs.min() + 1),
+        "center_u": float(xs.mean()),
+        "center_v": float(ys.mean()),
+        "distance_mm": distance,
+    }
+
+
+def feature_displacement(
+    baseline_depth: np.ndarray,
+    baseline_confidence: np.ndarray,
+    baseline_amplitude: np.ndarray,
+    current_depth: np.ndarray,
+    current_confidence: np.ndarray,
+    current_amplitude: np.ndarray,
+    params: Params,
+    intrinsics: dict,
+) -> dict:
+    """Compare denoised object outlines and convert the shift to millimeters.
+
+    Phase correlation supplies the pixel translation when the outlines agree.
+    The object centers are the fallback. Depth is the change in median range
+    of that same object. X and Y use the baseline width and distance so a
+    closer object does not inflate the step.
+    """
+    baseline = object_features(baseline_depth, baseline_confidence, baseline_amplitude, params)
+    current = object_features(current_depth, current_confidence, current_amplitude, params)
+    if baseline is None or current is None:
+        raise ValueError("視野中沒有可校正的物件")
+    if baseline["edge"].shape != current["edge"].shape:
+        raise ValueError("前後圖片尺寸不同，無法比較特徵")
+    fx, fy, _cx, _cy = _display_intrinsics(intrinsics, params, baseline["edge"].shape[1], baseline["edge"].shape[0], False)
+    if fx <= 0 or fy <= 0:
+        raise ValueError("視野中沒有可校正的物件")
+    (shift_u, shift_v), response = cv2.phaseCorrelate(baseline["edge"], current["edge"])
+    du = float(current["center_u"] - baseline["center_u"])
+    dv = float(current["center_v"] - baseline["center_v"])
+    height, width = baseline["edge"].shape[:2]
+    if float(response) >= 0.2 and abs(float(shift_u)) < width / 2.0 and abs(float(shift_v)) < height / 2.0:
+        du = float(shift_u)
+        dv = float(shift_v)
+    measured_base = {
+        "width_px": baseline["width_px"],
+        "center_u": baseline["center_u"],
+        "center_v": baseline["center_v"],
+        "distance_mm": baseline["distance_mm"],
+        "fx": fx,
+    }
+    measured_current = {
+        "width_px": current["width_px"],
+        "center_u": baseline["center_u"] + du,
+        "center_v": baseline["center_v"] + dv,
+        "distance_mm": current["distance_mm"],
+        "fx": fx,
+    }
+    delta = displacement_from_widths(measured_base, measured_current)
+    delta["feature_response"] = round(float(response), 3)
+    return delta
+
+
+def measure_central_object(
+    depth: np.ndarray,
+    confidence: np.ndarray,
+    amplitude: np.ndarray,
+    params: Params,
+    intrinsics: dict,
+    *,
+    software_flip: bool = False,
+    cut_angle: float | None = None,
+) -> dict:
+    """Measure the denoised object in the middle of the view.
+
+    Width and center come from its silhouette. Distance is the median depth
+    after the median filter. ``cut_angle`` is accepted so callers that know
+    the cutting travel can pass it through; the object itself supplies the
+    measurement. Saved frames use ``software_flip=False`` because the stored
+    image is already displayed.
+    """
+    height, width = depth.shape[:2]
+    fx, fy, cx, cy = _display_intrinsics(intrinsics, params, width, height, software_flip)
+    features = object_features(depth, confidence, amplitude, params)
+    if features is None or fx <= 0 or fy <= 0:
+        raise ValueError("視野中沒有可校正的物件")
+    distance = float(features["distance_mm"])
+    center_u = float(features["center_u"])
+    center_v = float(features["center_v"])
+    return {
+        "width_px": int(features["width_px"]),
         "center_u": center_u,
         "center_v": center_v,
         "distance_mm": distance,
@@ -156,7 +443,304 @@ def measure_central_object(
         "y_mm": (center_v - cy) * distance / fy,
         "z_mm": distance,
         "frame": {"width": int(width), "height": int(height)},
+        "mask": features["mask"],
     }
+
+
+DEPTH_EDGE_MM = 30.0
+CONF_EDGE = 24.0
+MAX_MARKS = 12
+
+
+def segment_objects(
+    depth: np.ndarray,
+    confidence: np.ndarray,
+    amplitude: np.ndarray,
+    params: Params,
+) -> list[dict]:
+    """Split a frame into objects using confidence edges and the judgment range.
+
+    Confidence falls across a real edge in a pixel or two, so a neighbor drop
+    of CONF_EDGE cuts more tightly than a depth step. A depth jump above
+    DEPTH_EDGE_MM still separates surfaces that keep a similar confidence.
+    Only pixels inside the preset judgment distance are candidates.
+    """
+    depth_mm = np.asarray(depth, dtype=np.float32)
+    conf = np.asarray(confidence, dtype=np.float32)
+    valid = (
+        np.isfinite(depth_mm)
+        & (depth_mm >= params.min_range_mm)
+        & (depth_mm <= params.max_range_mm)
+        & (depth_mm >= params.object_near_mm)
+        & (depth_mm <= params.object_far_mm)
+        & (conf >= params.confidence)
+        & (np.asarray(amplitude, dtype=np.float32) >= params.amplitude_threshold)
+    )
+    edge = np.zeros(valid.shape, dtype=bool)
+    horizontal = np.abs(depth_mm[:, 1:] - depth_mm[:, :-1])
+    confidence_drop = np.abs(conf[:, 1:] - conf[:, :-1])
+    split = valid[:, 1:] & valid[:, :-1] & ((horizontal > DEPTH_EDGE_MM) | (confidence_drop >= CONF_EDGE))
+    edge[:, 1:] |= split
+    edge[:, :-1] |= split
+    vertical = np.abs(depth_mm[1:, :] - depth_mm[:-1, :])
+    confidence_drop = np.abs(conf[1:, :] - conf[:-1, :])
+    split = valid[1:, :] & valid[:-1, :] & ((vertical > DEPTH_EDGE_MM) | (confidence_drop >= CONF_EDGE))
+    edge[1:, :] |= split
+    edge[:-1, :] |= split
+    count, labels, stats, centroids = cv2.connectedComponentsWithStats((valid & ~edge).astype(np.uint8), 8)
+    segments = []
+    for label in range(1, int(count)):
+        area = int(stats[label, cv2.CC_STAT_AREA])
+        box_w = int(stats[label, cv2.CC_STAT_WIDTH])
+        box_h = int(stats[label, cv2.CC_STAT_HEIGHT])
+        if area < 8 or box_w <= 0 or box_h <= 0:
+            continue
+        mask = labels == label
+        distance = float(np.median(depth_mm[mask]))
+        if not np.isfinite(distance) or distance <= 0:
+            continue
+        segments.append(
+            {
+                "mask": mask,
+                "distance_mm": distance,
+                "center_u": float(centroids[label, 0]),
+                "center_v": float(centroids[label, 1]),
+                "width_px": box_w,
+                "height_px": box_h,
+                "area": area,
+                "hu": _log_hu(mask),
+            }
+        )
+    return segments
+
+
+def segment_signature(segment: dict) -> dict:
+    return {
+        "distance_mm": round(float(segment["distance_mm"]), 2),
+        "center_u": round(float(segment["center_u"]), 2),
+        "center_v": round(float(segment["center_v"]), 2),
+        "width_px": int(segment["width_px"]),
+        "height_px": int(segment["height_px"]),
+        "area": int(segment["area"]),
+        "hu": [round(float(value), 5) for value in segment["hu"]],
+    }
+
+
+def segment_at(segments: list[dict], u: int, v: int) -> dict | None:
+    if not segments:
+        return None
+    height, width = segments[0]["mask"].shape
+    u = int(u)
+    v = int(v)
+    if not (0 <= u < width and 0 <= v < height):
+        return None
+    for segment in segments:
+        if bool(segment["mask"][v, u]):
+            return segment
+    best = None
+    best_dist = 4.0
+    for segment in segments:
+        ys, xs = np.nonzero(segment["mask"])
+        if xs.size == 0:
+            continue
+        dist = float(np.min(np.hypot(xs - u, ys - v)))
+        if dist <= best_dist and (best is None or dist < best_dist):
+            best = segment
+            best_dist = dist
+    return best
+
+
+def clean_selection(value: object, *, strict: bool = False) -> dict | None:
+    """A hand-drawn box in image pixels. ``None`` clears it."""
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        if strict:
+            raise ValueError("框選格式不正確")
+        return None
+    try:
+        box = {
+            "u": int(value["u"]),
+            "v": int(value["v"]),
+            "w": int(value["w"]),
+            "h": int(value["h"]),
+        }
+    except (KeyError, TypeError, ValueError):
+        if strict:
+            raise ValueError("框選格式不正確") from None
+        return None
+    if box["w"] < 4 or box["h"] < 4 or box["w"] > 4000 or box["h"] > 4000:
+        if strict:
+            raise ValueError("框選太小或太大")
+        return None
+    if box["u"] < 0 or box["v"] < 0:
+        if strict:
+            raise ValueError("框選超出畫面")
+        return None
+    return box
+
+
+def segments_inside(segments: list[dict], selection: dict | None) -> list[dict]:
+    """Keep objects whose center sits inside the hand-drawn box."""
+    if not selection:
+        return segments
+    left = int(selection["u"])
+    top = int(selection["v"])
+    right = left + int(selection["w"])
+    bottom = top + int(selection["h"])
+    return [
+        segment
+        for segment in segments
+        if left <= float(segment["center_u"]) < right and top <= float(segment["center_v"]) < bottom
+    ]
+
+
+STRIP_RATIO = 1.8
+
+
+def _strip_ratio(segment: dict) -> float:
+    """Long side divided by short side of the tightest rectangle around the object."""
+    ys, xs = np.nonzero(segment["mask"])
+    if xs.size < 3:
+        return 1.0
+    _center, (side_w, side_h), _angle = cv2.minAreaRect(np.column_stack((xs, ys)).astype(np.float32))
+    short = min(float(side_w), float(side_h))
+    long = max(float(side_w), float(side_h))
+    if short <= 0:
+        return 1.0
+    return long / short
+
+
+def central_segment(
+    segments: list[dict],
+    width: int,
+    height: int,
+    selection: dict | None = None,
+) -> dict | None:
+    """The largest strip at the middle of the view, or of the hand-drawn box."""
+    if not segments:
+        return None
+    if selection:
+        center_u = float(selection["u"]) + float(selection["w"]) / 2.0
+        center_v = float(selection["v"]) + float(selection["h"]) / 2.0
+        span_u = float(selection["w"])
+        span_v = float(selection["h"])
+    else:
+        center_u = (max(width, 1) - 1) / 2.0
+        center_v = (max(height, 1) - 1) / 2.0
+        span_u = float(max(width, 1))
+        span_v = float(max(height, 1))
+    reach_u = span_u * 0.25
+    reach_v = span_v * 0.25
+
+    def distance(segment: dict) -> float:
+        return (float(segment["center_u"]) - center_u) ** 2 + (float(segment["center_v"]) - center_v) ** 2
+
+    middle = [
+        segment
+        for segment in segments
+        if abs(float(segment["center_u"]) - center_u) <= reach_u
+        and abs(float(segment["center_v"]) - center_v) <= reach_v
+    ]
+    pool = middle or segments
+    strips = [segment for segment in pool if _strip_ratio(segment) >= STRIP_RATIO]
+    if strips:
+        return max(strips, key=lambda segment: (int(segment["area"]), -distance(segment)))
+    if middle:
+        return max(middle, key=lambda segment: (int(segment["area"]), -distance(segment)))
+    return min(segments, key=distance)
+
+
+def assign_marks(segments: list[dict], marks: list[dict]) -> list[int | None]:
+    """Give each live segment the saved number of the same physical object."""
+    assigned: list[int | None] = [None] * len(segments)
+    remaining = set(range(len(segments)))
+    ordered = sorted(marks, key=lambda mark: int(mark.get("number") or 0))
+    for mark in ordered:
+        best_index = None
+        best_score = None
+        for index in remaining:
+            score = _same_object_score(mark, segments[index])
+            if score is None:
+                continue
+            if best_score is None or score < best_score:
+                best_index = index
+                best_score = score
+        if best_index is None:
+            continue
+        assigned[best_index] = int(mark["number"])
+        remaining.remove(best_index)
+    return assigned
+
+
+def clean_track_marks(marks: object) -> list[dict]:
+    if marks is None:
+        return []
+    if not isinstance(marks, list):
+        raise ValueError("標示格式不正確")
+    cleaned = []
+    for mark in marks[:MAX_MARKS]:
+        parsed = _parse_mark(mark)
+        if parsed is not None:
+            cleaned.append(parsed)
+    cleaned.sort(key=lambda mark: mark["number"])
+    return cleaned
+
+
+def _same_object_score(saved: dict, current: dict) -> float | None:
+    try:
+        saved_distance = float(saved["distance_mm"])
+        current_distance = float(current["distance_mm"])
+        saved_area = max(float(saved["area"]), 1.0)
+        current_area = float(current["area"])
+        saved_hu = np.asarray(saved["hu"], dtype=np.float64)
+        current_hu = np.asarray(current["hu"], dtype=np.float64)
+    except (KeyError, TypeError, ValueError):
+        return None
+    if saved_hu.shape != (7,) or current_hu.shape != (7,):
+        return None
+    distance = abs(current_distance - saved_distance)
+    if distance > max(50.0, saved_distance * 0.12):
+        return None
+    area_ratio = current_area / saved_area
+    if area_ratio < 0.45 or area_ratio > 2.2:
+        return None
+    shape = float(np.linalg.norm(saved_hu - current_hu))
+    if shape > 1.2:
+        return None
+    center = float(
+        np.hypot(
+            float(saved.get("center_u") or 0) - float(current.get("center_u") or 0),
+            float(saved.get("center_v") or 0) - float(current.get("center_v") or 0),
+        )
+    )
+    return shape + distance / max(saved_distance, 1.0) + center / 1000.0
+
+
+def _log_hu(mask: np.ndarray) -> list[float]:
+    hu = cv2.HuMoments(cv2.moments(mask.astype(np.uint8))).flatten()
+    logged = []
+    for value in hu:
+        value = float(value)
+        if not np.isfinite(value) or value == 0.0:
+            logged.append(0.0)
+        else:
+            logged.append(float(-np.sign(value) * np.log10(abs(value))))
+    return logged
+
+
+def _parse_mark(mark: object) -> dict | None:
+    if not isinstance(mark, dict):
+        return None
+    try:
+        number = int(mark["number"]) if "number" in mark else 0
+        parsed = segment_signature(mark)
+    except (KeyError, TypeError, ValueError):
+        return None
+    if number < 1 or len(parsed["hu"]) != 7:
+        return None
+    parsed["number"] = number
+    return parsed
 
 
 def point_from_metrics(metrics: dict) -> dict:
@@ -380,6 +964,74 @@ class ObjectStore:
             view = _find(item["views"], view_id, "找不到視角")
             return self._public_object(item), _copy(view)
 
+    def cut_angle(self, object_id: str, view_id: str) -> float | None:
+        """Image angle of the G-code cut paired with this position.
+
+        The rectangle marker uses the perpendicular of this angle, so its long
+        sides stand square to the cutting travel.
+        """
+        with self._lock:
+            data = self._load()
+            item = _find(data["objects"], object_id, "找不到物件")
+            views = item.get("views") or []
+            index = next((pos for pos, view in enumerate(views) if view.get("id") == view_id), None)
+            if index is None:
+                raise NotFound("找不到視角")
+            source = self._read_gcode(str(item["id"]))
+        if not source:
+            return None
+        segments = parse_segments(source)
+        if len(segments) != len(views):
+            return None
+        vector = cut_direction(source, index)
+        if vector is None:
+            return None
+        return math.atan2(vector[1], vector[0])
+
+    def set_selection(self, object_id: str, view_id: str, selection: object) -> dict:
+        box = clean_selection(selection, strict=True)
+        with self._lock:
+            data = self._load()
+            item = _find(data["objects"], object_id, "找不到物件")
+            view = _find(item["views"], view_id, "找不到視角")
+            view["selection"] = box
+            item["updated_at"] = _now()
+            self._save(data)
+            return self._public_object(item)
+
+    def toggle_mark(self, object_id: str, view_id: str, signature: dict) -> dict:
+        incoming = segment_signature(signature)
+        with self._lock:
+            data = self._load()
+            item = _find(data["objects"], object_id, "找不到物件")
+            view = _find(item["views"], view_id, "找不到視角")
+            marks = [mark for mark in (view.get("marks") or []) if isinstance(mark, dict)]
+            hit = None
+            hit_score = None
+            for index, mark in enumerate(marks):
+                score = _same_object_score(mark, incoming)
+                if score is None:
+                    continue
+                if hit_score is None or score < hit_score:
+                    hit = index
+                    hit_score = score
+            if hit is None:
+                if len(marks) >= MAX_MARKS:
+                    raise ValueError("最多標示 12 個物體")
+                used = {int(mark.get("number") or 0) for mark in marks}
+                number = 1
+                while number in used:
+                    number += 1
+                stored = dict(incoming)
+                stored["number"] = number
+                marks.append(stored)
+            else:
+                del marks[hit]
+            view["marks"] = marks
+            item["updated_at"] = _now()
+            self._save(data)
+            return self._public_object(item)
+
     def save_baseline_frame(
         self,
         object_id: str,
@@ -445,6 +1097,9 @@ class ObjectStore:
     def _public_object(self, item: dict) -> dict:
         copied = _copy(item)
         copied["max_correction_mm"] = float(item.get("max_correction_mm", DEFAULT_MAX_CORRECTION_MM))
+        for view in copied.get("views") or []:
+            view["marks"] = clean_track_marks(view.get("marks"))
+            view["selection"] = clean_selection(view.get("selection"))
         source = self._read_gcode(str(item["id"]))
         copied["program"] = self._program_summary(item, source)
         return copied
@@ -560,6 +1215,7 @@ def _position_views(count: int) -> list[dict]:
                 "captured_at": None,
                 "params": {},
                 "point": None,
+                "marks": [],
             }
         )
     return views
